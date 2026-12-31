@@ -113,6 +113,18 @@ function Disable-ProofAccount($Identity) {
     if ((Get-LocalUser -SID $Identity).Enabled) { throw 'STOP. The test account is still enabled.' }
 }
 
+function Get-WorkerPaths($Access, $Entries, $Game) {
+    # Only change a private ACL if a grant matches this actual Windows token,
+    # or if a conditional grant cannot safely be excluded.
+    $ids = @($Access.groups) + @($Access.identity, '*')
+    $Game
+    foreach ($entry in $Entries) {
+        foreach ($grantee in $entry.groups) {
+            if ($grantee -in $ids) { $entry.path; break }
+        }
+    }
+}
+
 function Test-RestoredAccess([string]$Path, $Identity, [string]$Saved) {
     $acl = Get-Acl -LiteralPath $Path
     $left = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
@@ -132,6 +144,7 @@ function Invoke-LiveProbe($Identity, $Password, $Targets) {
     $start.WorkingDirectory = $kit
     $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
     $start.EnvironmentVariables.Clear()
     foreach ($key in 'SystemRoot','windir','SystemDrive','COMPUTERNAME','PROCESSOR_ARCHITECTURE') {
         $start.EnvironmentVariables[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -140,9 +153,6 @@ function Invoke-LiveProbe($Identity, $Password, $Targets) {
     foreach ($key in 'HOME','USERPROFILE','TEMP','TMP','APPDATA','LOCALAPPDATA') {
         $start.EnvironmentVariables[$key] = $scratch
     }
-    $payload = @{identity=$Identity.Value; targets=@($Targets)} | ConvertTo-Json -Compress
-    $bytes = [Text.Encoding]::UTF8.GetBytes($payload + "`n")
-    if ($bytes.Length -gt 60000) { throw 'Probe request too large.' }
     $job = [Boundary]::CreateGuard()
     $child = $null
     try {
@@ -154,6 +164,27 @@ function Invoke-LiveProbe($Identity, $Password, $Targets) {
         } finally {
             Disable-ProofAccount $Identity
         }
+        $received = $child.StandardOutput.ReadLineAsync()
+        if (!$received.Wait(20000)) { throw 'No group evidence from probe.' }
+        $access = $received.Result | ConvertFrom-Json
+        if ($access.identity -ne $Identity.Value -or !$access.groups.Count -or
+            $access.groups -notcontains 'S-1-5-4' -or $access.groups -contains 'S-1-5-32-544') {
+            throw 'Expected a local standard interactive identity.'
+        }
+        $paths = @(Get-WorkerPaths $access $privateScan.boundaries $gameBoundaries | Select-Object -Unique)
+        $log = @{sid=$Identity.Value; paths=$paths; saved=@()}
+        foreach ($entry in $paths) {
+            if ($entry -notin $scope) { throw 'Out-of-scope permission request.' }
+            Assert-PlainPath $entry
+            $log.saved += (Get-Acl -LiteralPath $entry).Sddl
+        }
+        $log | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$record.new" -Encoding UTF8
+        [IO.File]::Move("$record.new", $record)
+        foreach ($entry in $paths) { Set-WorkerDeny $entry $Identity $false }
+        $null = Get-PrivateTest
+        $payload = @{identity=$Identity.Value; targets=@($Targets)} | ConvertTo-Json -Compress
+        $bytes = [Text.Encoding]::UTF8.GetBytes($payload + "`n")
+        if ($bytes.Length -gt 60000) { throw 'Probe request too large.' }
         $sent = $child.StandardInput.BaseStream.WriteAsync($bytes,0,$bytes.Length)
         if (!$sent.Wait(15000)) { throw 'Probe did not accept its inputs.' }
         $child.StandardInput.Close()
@@ -175,6 +206,16 @@ if ($Mode -eq 'SelfTest') {
     $doc = Join-Path $fixture 'sample.txt'
     $testId = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-10401-10402-10403-65001')
     try {
+        $fake = @{identity=$testId.Value; groups=@('S-1-5-21-10401-10402-10403-513')}
+        $entries = @(@{path='outside';groups=@('unrelated')},@{path='inside';groups=$fake.groups},
+                     @{path='conditional';groups=@('*')})
+        $actual = @(Get-WorkerPaths $fake $entries @('game'))
+        if (($actual -join ',') -ne 'game,inside,conditional') { throw 'Group selection failed.' }
+        $raw = [Security.AccessControl.RawSecurityDescriptor]::new('D:(A;;FR;;;BU)')
+        $raw.DiscretionaryAcl.InsertAce(0, [Security.AccessControl.CommonAce]::new(
+            'None','AccessAllowed',1,$testId,$true,[byte[]]@(0,0,0,0)))
+        $raw.DiscretionaryAcl.RemoveAce(1)
+        if (![Boundary]::HasGrant($raw)) { throw 'Callback grant was skipped.' }
         [IO.File]::WriteAllText($doc, 'fixture')
         $before = (Get-Acl -LiteralPath $fixture).Sddl
         $null = [Boundary]::Inventory($fixture)
@@ -236,15 +277,17 @@ $secondary = Get-CimInstance -ClassName Win32_Service -Filter "Name='seclogon'"
 if (!$secondary -or $secondary.StartMode -eq 'Disabled') { throw 'Secondary Logon is unavailable.' }
 $test = Get-PrivateTest
 $privateScan = Get-PrivateInventory "$PSScriptRoot\runtime"
-$boundaries = @([Boundary]::Inventory($test.game)) + @($privateScan.boundaries)
+$gameBoundaries = @([Boundary]::Inventory($test.game))
+$boundaries = $gameBoundaries + @($privateScan.boundaries | ForEach-Object { $_.path })
 $boundaries = @($boundaries | Select-Object -Unique)
 if (!$boundaries.Count) { throw 'No game inventory.' }
 $targets = @($test.targets) + @($privateScan.targets) + $boundaries
 $known = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
-Write-Output "Inventory complete. $($boundaries.Count) permission boundaries, $($targets.Count) access tests."
+Write-Output "Inventory complete. $($boundaries.Count) potential permission boundaries, $($targets.Count) access tests."
 if ($Mode -eq 'Audit') {
     if ($known -or (Test-Path -LiteralPath $base)) { throw 'Name or installation folder already in use.' }
-    Write-Output 'Audit complete. No account or permissions changed.'
+    $boundaries | Set-Content -LiteralPath "$PSScriptRoot\scope.txt" -Encoding UTF8
+    Write-Output 'Audit complete. Saved scope.txt locally. No account or permissions changed.'
     return
 }
 
@@ -257,11 +300,6 @@ $archive = Join-Path $PSScriptRoot 'runtime.zip'
 Assert-PlainPath $archive
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $marker = 'Hermes proof ' + [Guid]::NewGuid().ToString('N')
-$log = @{paths=$boundaries; saved=@()}
-foreach ($entry in $boundaries) {
-    Assert-PlainPath $entry
-    $log.saved += (Get-Acl -LiteralPath $entry).Sddl
-}
 New-ProtectedFolder $base $owner 'ReadAndExecute'
 @{marker=$marker} | ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding UTF8
 $random = [byte[]]::new(36)
@@ -274,15 +312,11 @@ $sid = $null
 try {
     $account = New-LocalUser -Name $name -Disabled -AccountExpires (Get-Date).AddMinutes(3) -Password $password -Description $marker
     $sid = $account.SID
-    $log.sid = $sid.Value
-    $log | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$record.new" -Encoding UTF8
-    [IO.File]::Move("$record.new", $record)
     [Boundary]::LocalOnly($sid)
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     if (!(Get-LocalGroupMember -SID $users | Where-Object { $_.SID -eq $sid })) {
         Add-LocalGroupMember -SID $users -Member $account
     }
-    foreach ($entry in $boundaries) { Set-WorkerDeny $entry $sid $false }
     New-ProtectedFolder $kit $sid 'ReadAndExecute'
     New-ProtectedFolder $scratch $sid 'Modify'
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $kit)

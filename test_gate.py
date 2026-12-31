@@ -17,6 +17,12 @@ import win32security
 
 
 class Inventory(unittest.TestCase):
+    def test_arbitrary_local_group_is_never_silently_ignored(self):
+        sid = "S-1-5-21-10401-10402-10403-513"
+        sd = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            f"D:(A;;GR;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)", 1)
+        self.assertEqual(inventory.grants(sd, False, inventory.trusted_identities()), [sid])
+
     def test_generic_and_inherit_only(self):
         for group in ("S-1-2-0", "S-1-2-1", "S-1-5-32-545"):
             sid = win32security.ConvertStringSidToSid(group)

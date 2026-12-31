@@ -5,14 +5,14 @@ from pathlib import Path
 import stat
 import sys
 
+import win32api
 import win32security
 
-COMMON = {
-    "S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-4", "S-1-5-11", "S-1-5-15",
-    "S-1-5-32-545", "S-1-5-64-10", "S-1-5-113",
-}
-# Generic masks, DELETE / WRITE_DAC / WRITE_OWNER, and directory and file rights.
-ACCESS_MASK = 0xF00D0047
+
+def trusted_identities():
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
+    owner = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+    return {"S-1-5-18", "S-1-5-32-544", win32security.ConvertSidToStringSid(owner)}
 
 
 def needs_boundary(ace, root):
@@ -21,8 +21,7 @@ def needs_boundary(ace, root):
         return False  # inherited, handled where the grant originates
     if kind in (5, 9, 11):
         return True  # conservatively include object and callback allow entries
-    return (kind == 0 and bool(ace[1] & ACCESS_MASK)
-            and win32security.ConvertSidToStringSid(ace[2]) in COMMON)
+    return kind == 0 and ace[1] != 0
 
 
 def contained(link, roots):
@@ -36,14 +35,17 @@ def contained(link, roots):
     return any(target.is_relative_to(root) for root in roots)
 
 
-def broad_grant(sd, root):
+def grants(sd, root, trusted):
     dacl = sd.GetSecurityDescriptorDacl()
     if dacl is None:
         raise ValueError("null access list")
+    identities = set()
     for i in range(dacl.GetAceCount()):
-        if needs_boundary(dacl.GetAce(i), root):
-            return True
-    return False
+        ace = dacl.GetAce(i)
+        if needs_boundary(ace, root):
+            # A conditional allow is always a candidate, irrespective of trustee.
+            identities.add("*" if ace[0][0] else win32security.ConvertSidToStringSid(ace[2]))
+    return sorted(identities - trusted)
 
 
 def inventory(roots):
@@ -52,13 +54,15 @@ def inventory(roots):
                         or p.parent == p or not p.is_dir() for p in roots):
         raise ValueError("invalid root")
     examples, boundaries = {}, []
+    trusted = trusted_identities()
     mask = (win32security.OWNER_SECURITY_INFORMATION |
             win32security.GROUP_SECURITY_INFORMATION |
             win32security.DACL_SECURITY_INFORMATION)
     count = links = 0
     for root in roots:
-        if broad_grant(win32security.GetFileSecurity(str(root), mask), True):
-            boundaries.append(str(root))
+        groups = grants(win32security.GetFileSecurity(str(root), mask), True, trusted)
+        if groups:
+            boundaries.append(dict(path=str(root), groups=groups))
         pending = [root]
         while pending:
             with os.scandir(pending.pop()) as entries:
@@ -80,9 +84,9 @@ def inventory(roots):
                     sd = win32security.GetFileSecurity(path, mask)
                     key = (root, folder, bytes(sd))
                     if key not in examples:
-                        examples[key] = (path, broad_grant(sd, False))
+                        examples[key] = (path, grants(sd, False, trusted))
                     if examples[key][1]:
-                        boundaries.append(entry.path)
+                        boundaries.append(dict(path=entry.path, groups=examples[key][1]))
                     count += 1
     return dict(items=count, links=links, targets=[v[0] for v in examples.values()],
                 boundaries=boundaries)

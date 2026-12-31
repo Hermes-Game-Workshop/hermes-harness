@@ -26,17 +26,24 @@ def denied(path, access):
 
 def run():
     # No child can start before the parent binds the job and disables the account.
-    request = json.loads(sys.stdin.buffer.readline(65536).decode("utf-8-sig"))
-    if not request["targets"] or not request["identity"]:
-        return 21
     import win32api
     import win32security
     token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), 8)
     sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
-    if win32security.ConvertSidToStringSid(sid) != request["identity"]:
-        return 22
     if ctypes.windll.shell32.IsUserAnAdmin():
         return 23
+    identity = win32security.ConvertSidToStringSid(sid)
+    groups = win32security.GetTokenInformation(token, win32security.TokenGroups)
+    # Local pipe only. The parent matches the actual token's groups to the inventory
+    # while this process is idle. No directory access or tool use before release.
+    print(json.dumps(dict(identity=identity, groups=[
+        win32security.ConvertSidToStringSid(member) for member, _ in groups
+    ])), flush=True)
+    request = json.loads(sys.stdin.buffer.readline(65536).decode("utf-8-sig"))
+    if not request["targets"] or not request["identity"]:
+        return 21
+    if identity != request["identity"]:
+        return 22
     for path in request["targets"]:
         if not denied(path, 1) or not denied(path, 2):
             return 24

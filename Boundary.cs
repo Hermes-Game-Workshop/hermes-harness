@@ -10,6 +10,17 @@ using System.Security.Principal;
 
 public static class Boundary
 {
+    public static bool HasGrant(RawSecurityDescriptor descriptor)
+    {
+        if (descriptor.DiscretionaryAcl == null) throw new IOException("Null access list.");
+        foreach (GenericAce entry in descriptor.DiscretionaryAcl) {
+            if (entry.IsInherited) continue;
+            var ace = entry as QualifiedAce;
+            if (ace == null || ace.AceQualifier == AceQualifier.AccessAllowed) return true;
+        }
+        return false;
+    }
+
     // The parent deny propagates unless inheritance stops or an explicit allow wins.
     // Inspect metadata only, including files. Never traverse a junction.
     public static string[] Inventory(string root)
@@ -26,10 +37,8 @@ public static class Boundary
                 ? (FileSystemSecurity)dir.GetAccessControl(AccessControlSections.Access)
                 : ((FileInfo)p).GetAccessControl(AccessControlSections.Access);
             if (!acl.AreAccessRulesCanonical) throw new IOException("Non-canonical permissions.");
-            bool boundary = (p.FullName == root || acl.AreAccessRulesProtected);
-            foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, false, typeof(SecurityIdentifier))) {
-                if (rule.AccessControlType == AccessControlType.Allow) boundary = true;
-            }
+            var raw = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
+            bool boundary = p.FullName == root || acl.AreAccessRulesProtected || HasGrant(raw);
             if (boundary) result.Add(p.FullName);
             if (dir != null)
                 foreach (FileSystemInfo item in dir.EnumerateFileSystemInfos()) stack.Push(item);
