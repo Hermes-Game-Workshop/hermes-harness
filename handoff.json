@@ -1,0 +1,6 @@
+{
+  "task": "step-1-isolation-proof",
+  "revision": "1",
+  "next": "Verify denial and permitted writing on disposable targets.",
+  "repairs": 0
+}

@@ -1,0 +1,11 @@
+local.json
+account.json
+passed.json
+*.zip
+*.log
+.env*
+__pycache__/
+runtime/
+scratch/
+interpreters/
+locked.txt
