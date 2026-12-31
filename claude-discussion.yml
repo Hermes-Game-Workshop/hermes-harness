@@ -22,6 +22,7 @@ jobs:
     permissions:
       pull-requests: read
       issues: write
+      actions: read
     outputs:
       packet: ${{ steps.admit.outputs.packet }}
       marker: ${{ steps.admit.outputs.marker }}
@@ -54,17 +55,30 @@ jobs:
             const history = []
             for (const item of comments) {
               if (item.user.id !== 41898282 || item.user.login !== 'github-actions[bot]') continue
-              const match = /^<!-- workshop-v1 (plan|code) ([1-5]) (\d+) ([a-f0-9]{40}) ([a-f0-9]{40}) (waiting|answered|paused) -->/.exec(item.body)
-              if (match) history.push({phase:match[1], round:match[2], source:match[3], status:match[6], body:item.body.slice(0,2000)})
+              const match = /^<!-- workshop-v1 (plan|code) ([1-5]) (\d+) ([a-f0-9]{40}) ([a-f0-9]{40}) (\d+) (waiting|agree|minor|serious|paused) -->/.exec(item.body)
+              if (!match && item.body.startsWith('<!-- workshop-v1 ')) throw Error('Damaged review history')
+              if (match) history.push({id:item.id, phase:match[1], round:match[2], source:match[3],
+                base:match[5], run:match[6], status:match[7], body:item.body.slice(0,2000)})
             }
-            if (history.some(h => Number(h.source) >= comment.id || h.status === 'waiting')) return
+            if (history.some(h => Number(h.source) >= comment.id)) return
             const previous = history.at(-1)
+            if (history.slice(0,-1).some(h => h.status === 'waiting')) throw Error('Incomplete ledger')
+            if (previous?.status === 'waiting') {
+              const {data: run} = await github.rest.actions.getWorkflowRun({...context.repo, run_id:Number(previous.run)})
+              if (run.status !== 'completed') return
+              if (run.event !== 'issue_comment' || run.head_sha !== previous.base ||
+                  run.path !== '.github/workflows/claude-discussion.yml') throw Error('Unverified prior run')
+              await github.rest.issues.updateComment({...context.repo, comment_id:previous.id,
+                body:previous.body.split('\n')[0].replace(' waiting -->',' paused -->')+'\nInterrupted. Resume this round.'})
+              previous.status = 'paused'
+            }
             if (previous?.status === 'paused' && (previous.phase !== phase || previous.round !== round)) return
-            const answers = history.filter(h => h.status === 'answered')
+            const answers = history.filter(h => ['agree','minor','serious'].includes(h.status))
             const same = answers.filter(h => h.phase === phase)
             if (Number(round) !== same.length + 1 || same.some((h,i) => Number(h.round) !== i+1)) return
             if (phase === 'plan' && history.some(h => h.phase === 'code')) return
-            if (phase === 'code' && !answers.some(h => h.phase === 'plan')) return
+            const plan = answers.filter(h => h.phase === 'plan').at(-1)
+            if (phase === 'code' && !['agree','minor'].includes(plan?.status)) return
             if (!pull.changed_files || pull.changed_files > 60) throw Error('Split the proposal into smaller changes')
             const {data: files} = await github.rest.pulls.listFiles({...pr, per_page: 100})
             if (files.length !== pull.changed_files || files.some(f =>
@@ -75,7 +89,7 @@ jobs:
               files:files.map(f => ({path:f.filename, previous:f.previous_filename, patch:f.patch}))})
             if (Buffer.byteLength(packet) > 85000) throw Error('Diff exceeds the review budget')
             if (!await current()) return
-            const key = 'workshop-v1 ' + [phase, round, comment.id, head, context.sha].join(' ')
+            const key = 'workshop-v1 ' + [phase, round, comment.id, head, context.sha, context.runId].join(' ')
             const {data: slot} = await github.rest.issues.createComment({...thread,
               body:'<!-- ' + key + ' waiting -->\nClaude discussion in progress for ' + head.slice(0,7) + '.'})
             core.setOutput('marker', JSON.stringify({key, id:slot.id, head, phase, round}))
@@ -119,8 +133,14 @@ jobs:
         with:
           script: |
             const {data:p} = await github.rest.pulls.get({...context.repo,pull_number:context.payload.issue.number})
-            if (p.state !== 'open' || p.base.ref !== 'main' || p.base.sha !== context.sha ||
-                p.head.repo?.id !== context.payload.repository.id || p.head.sha !== JSON.parse(process.env.MARKER).head) {
+            const m = JSON.parse(process.env.MARKER)
+            const {data:src} = await github.rest.issues.getComment({...context.repo,comment_id:context.payload.comment.id})
+            const {data:slot} = await github.rest.issues.getComment({...context.repo,comment_id:m.id})
+            if (src.user.id !== 375829058 || src.body !== context.payload.comment.body ||
+                src.updated_at !== context.payload.comment.updated_at || slot.user.id !== 41898282 ||
+                !slot.body.startsWith('<!-- '+m.key+' waiting -->') || p.user.id !== 375829058 ||
+                p.state !== 'open' || p.base.ref !== 'main' || p.base.sha !== context.sha ||
+                p.head.repo?.id !== context.payload.repository.id || p.head.sha !== m.head) {
               throw Error('Candidate changed')
             }
       - id: claude
@@ -129,6 +149,7 @@ jobs:
           github_token: ${{ github.token }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allow_fork_prs: 'false'
+          track_progress: 'false'
           display_report: 'false'
           show_full_output: 'false'
           claude_args: >-
@@ -175,7 +196,7 @@ jobs:
             const ok = fresh && process.env.STATUS === 'success' && ['agree','minor','serious'].includes(a?.position) &&
               typeof a.reason === 'string' && a.reason.trim().length && a.reason.length <= 1400 &&
               !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(a.reason)
-            const tag = '<!-- '+m.key+(ok?' answered':' paused')+' -->\n'
+            const tag = '<!-- '+m.key+' '+(ok?a.position:'paused')+' -->\n'
             const heading = 'Claude · '+m.phase+' '+m.round+'/'+(m.phase === 'plan' ? 3 : 5)+' · '+m.head.slice(0,7)
             const text = ok ? heading+' · '+a.position+'\n\n    '+a.reason.trim().replaceAll('@','＠').replaceAll('\n','\n    ')
               : heading+' · '+(fresh?'No usable answer. Resume the same round when available.':'Revision changed. Refresh the evidence and resume the same round.')
