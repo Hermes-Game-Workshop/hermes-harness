@@ -6,11 +6,13 @@ A fixed workflow on main handles a new proposal from the workshop machine accoun
 
 The proposal starts with `Hermes discussion plan 1 HEAD` or `Hermes discussion code 1 HEAD`. Replace HEAD with the full current commit ID. A second line explains the proposal, evidence or changes since the last response. Hermes sends this as an ordinary comment without the owner carrying messages.
 
-Use at most three plan rounds and five code rounds. Code requires a completed plan discussion. Do not return to planning after code begins. GPT records minor differences and the chosen approach in the thread. Pause serious disputes for the owner. Keep the two-attempt limit for failed checks separate.
+Use at most three plan rounds and five code rounds. Code requires a plan answer marked agree or minor. Do not return to planning after code begins. GPT records minor differences and the chosen approach in the thread. Pause unresolved serious disputes for the owner. Keep the two-attempt limit for failed checks separate.
 
 Both participants follow one AGENTS.md of fewer than 150 lines. The only line in CLAUDE.md is `@AGENTS.md`. Trusted instructions come from main. A pull request cannot replace the instructions for its own discussion.
 
-Each round has one workflow comment with the request ID, phase, round, base, head and state. A failed or incomplete call pauses the round. The harness saves the outstanding work, including retry timing and repair count. Once access is available, Hermes sends a fresh authenticated proposal for the paused round. The previous answer is never inferred. A changed revision needs current evidence. A completed exchange cannot be retried.
+Each attempt has one workflow comment with the request ID, phase, round, base, head, run ID and state. A failed or incomplete call pauses the round. A waiting record may be recovered only after the identical workflow run has ended. The harness saves outstanding work, including retry timing and repair count. Once access is available, Hermes sends a fresh authenticated proposal for the paused round. The previous answer is never inferred. A completed exchange cannot be retried.
+
+If main moves, refresh the task branch against the new base, rerun the affected checks, invalidate older test evidence and submit a fresh proposal with the new head. Keep the same task and counts. A stale answer never authorises the next operation. This workflow handles the Claude exchange. Hermes schedules resumptions and enforces the separate repair budget.
 
 Use the Claude Code GitHub Action pinned to a full commit. Keep the Claude subscription token in a GitHub environment restricted to main. Only the read-only analysis job receives it. Give Claude public proposal text and the corresponding diff. Never run candidate code or expose editing tools. A separate job posts validated feedback on the same revision. Neither AI approves or merges.
 
