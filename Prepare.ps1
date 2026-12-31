@@ -40,7 +40,7 @@ $exe = "$runtime\python\python.exe"
 Assert-ToolResult
 & $Uv pip install --no-config --quiet --no-build --no-deps --require-hashes --link-mode copy -r "$destination\locked.txt" --python $exe --target "$runtime\python\Lib\site-packages"
 Assert-ToolResult
-foreach ($file in 'gate.py','policy.py','probe.py','task.json','decisions.md','handoff.json','test_gate.py') {
+foreach ($file in 'gate.py','policy.py','probe.py','inventory.py','task.json','decisions.md','handoff.json','test_gate.py') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $app
 }
 foreach ($file in 'Boundary.cs','Setup.ps1','Run-Setup.cmd') {

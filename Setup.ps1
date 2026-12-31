@@ -12,6 +12,7 @@ if ($Mode -in 'Prove','Undo' -and !$principal.IsInRole([Security.Principal.Windo
 $name = 'HermesWorker'
 $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'HermesWorkshop'
 $record = Join-Path $base 'account.json'
+$pending = Join-Path $base 'pending.json'
 $kit = Join-Path $base 'proof'
 $scratch = Join-Path $base 'scratch'
 $passFile = Join-Path $base 'passed.json'
@@ -55,6 +56,17 @@ function Get-PrivateTest {
         throw 'Invalid private game folder.'
     }
     $targets = @($local.targets)
+    $homeRoot = $env:USERPROFILE.TrimEnd('\') + '\'
+    foreach ($tree in $local.privateTrees) {
+        Assert-PlainPath $tree
+        if (!$tree.StartsWith($homeRoot, [StringComparison]::OrdinalIgnoreCase) -or
+            $targets -notcontains $tree -or $PSScriptRoot.StartsWith($tree + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Private scope is outside the owner profile, contains the kit or lacks a root probe.'
+        }
+    }
+    if ($local.privateTrees -notcontains ($homeRoot + 'Documents') -or $local.privateTrees -notcontains ($homeRoot + 'Desktop')) {
+        throw 'Include the owner documents and desktop in the nested inventory.'
+    }
     if ($targets.Count -lt 3 -or $targets -notcontains $env:USERPROFILE -or
         $targets -notcontains $local.game) { throw 'Incomplete isolation scope.' }
     foreach ($path in $targets) {
@@ -67,6 +79,14 @@ function Get-PrivateTest {
         }
     }
     return $local
+}
+
+function Get-PrivateInventory([string]$Runtime) {
+    $data = & "$Runtime\python\python.exe" -I -B "$Runtime\app\inventory.py" "$PSScriptRoot\local.json" --probe-input
+    if ($LASTEXITCODE -ne 0) { throw 'Private inventory failed. No partial inventory accepted.' }
+    $result = $data | ConvertFrom-Json
+    if ($result.items -le 0 -or !$result.targets.Count) { throw 'Empty inventory.' }
+    return $result
 }
 
 function Set-WorkerDeny([string]$Path, $Identity, [bool]$Remove) {
@@ -174,23 +194,41 @@ if ($Mode -eq 'SelfTest') {
 
 if ($Mode -eq 'Undo') {
     Assert-PlainPath $base
+    Assert-PlainPath $pending
+    $intent = Get-Content -LiteralPath $pending -Encoding UTF8 -Raw | ConvertFrom-Json
+    $worker = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
+    if (!$worker) { Write-Output 'No worker exists. No permission changes to undo.'; return }
+    if ($worker.Description -cne $intent.marker) { throw 'Unrelated account. No changes made.' }
+    $sid = $worker.SID
+    if (!(Test-Path -LiteralPath $record)) {
+        Disable-ProofAccount $sid
+        Write-Output 'Interrupted account creation. Worker disabled. No permission changes had started.'
+        return
+    }
     Assert-PlainPath $record
     $previous = Get-Content -LiteralPath $record -Encoding UTF8 -Raw | ConvertFrom-Json
-    $sid = [Security.Principal.SecurityIdentifier]::new($previous.sid)
-    if ((Get-LocalUser -SID $sid).Name -ne $name) { throw 'Account mismatch.' }
+    if ($previous.sid -ne $sid.Value) { throw 'Account mismatch.' }
     Disable-ProofAccount $sid
     if (Test-Path -LiteralPath $passFile) { Remove-Item -LiteralPath $passFile }
-    foreach ($entry in $previous.paths) { Set-WorkerDeny $entry $sid $true }
-    [Boundary]::LocalOnly($sid, $false)
-    Write-Output 'Proof permissions removed. The dedicated account is disabled. Files retained.'
+    $missing = 0
+    foreach ($entry in $previous.paths) {
+        if (!(Test-Path -LiteralPath $entry -ErrorAction Stop)) { $missing++; continue }
+        Set-WorkerDeny $entry $sid $true
+    }
+    Write-Output "Proof folder rules removed. $missing missing paths skipped. Worker disabled. Local-only logon restrictions retained."
     return
 }
 
+$secondary = Get-CimInstance -ClassName Win32_Service -Filter "Name='seclogon'"
+if (!$secondary -or $secondary.StartMode -eq 'Disabled') { throw 'Secondary Logon is unavailable.' }
 $test = Get-PrivateTest
-$boundaries = [Boundary]::Inventory($test.game)
+$privateScan = Get-PrivateInventory "$PSScriptRoot\runtime"
+$boundaries = @([Boundary]::Inventory($test.game)) + @($privateScan.boundaries)
+$boundaries = @($boundaries | Select-Object -Unique)
 if (!$boundaries.Count) { throw 'No game inventory.' }
+$targets = @($test.targets) + @($privateScan.targets) + $boundaries
 $known = Get-LocalUser -Name $name -ErrorAction SilentlyContinue
-Write-Output "Inventory complete. $($boundaries.Count) permission boundaries, $(@($test.targets).Count) access tests."
+Write-Output "Inventory complete. $($boundaries.Count) permission boundaries, $($targets.Count) access tests."
 if ($Mode -eq 'Audit') {
     if ($known -or (Test-Path -LiteralPath $base)) { throw 'Name or installation folder already in use.' }
     Write-Output 'Audit complete. No account or permissions changed.'
@@ -200,7 +238,15 @@ if ($Mode -eq 'Audit') {
 if ($known -or (Test-Path -LiteralPath $base)) { throw 'Existing account or installation. Do not overwrite it.' }
 $archive = Join-Path $PSScriptRoot 'runtime.zip'
 Assert-PlainPath $archive
-New-ProtectedFolder $base $null 'ReadAndExecute'
+$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$marker = 'Hermes proof ' + [Guid]::NewGuid().ToString('N')
+$log = @{paths=$boundaries; saved=@()}
+foreach ($entry in $boundaries) {
+    Assert-PlainPath $entry
+    $log.saved += (Get-Acl -LiteralPath $entry).Sddl
+}
+New-ProtectedFolder $base $owner 'ReadAndExecute'
+@{marker=$marker} | ConvertTo-Json | Set-Content -LiteralPath $pending -Encoding UTF8
 $random = [byte[]]::new(36)
 $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
 $generator.GetBytes($random)
@@ -209,14 +255,12 @@ $password = ConvertTo-SecureString ('Aa7!' + [Convert]::ToBase64String($random))
 [Array]::Clear($random,0,$random.Length)
 $sid = $null
 try {
-    $account = New-LocalUser -Name $name -Disabled -AccountExpires (Get-Date).AddMinutes(3) -Password $password -Description 'Hermes step 1 isolation proof'
+    $account = New-LocalUser -Name $name -Disabled -AccountExpires (Get-Date).AddMinutes(3) -Password $password -Description $marker
     $sid = $account.SID
-    $log = @{sid=$sid.Value; paths=@($boundaries); saved=@()}
-    foreach ($entry in $boundaries) {
-        $log.saved += (Get-Acl -LiteralPath $entry).Sddl
-    }
-    $log | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $record -Encoding UTF8
-    [Boundary]::LocalOnly($sid, $true)
+    $log.sid = $sid.Value
+    $log | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$record.new" -Encoding UTF8
+    [IO.File]::Move("$record.new", $record)
+    [Boundary]::LocalOnly($sid)
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     if (!(Get-LocalGroupMember -SID $users | Where-Object { $_.SID -eq $sid })) {
         Add-LocalGroupMember -SID $users -Member $account
@@ -226,7 +270,7 @@ try {
     New-ProtectedFolder $scratch $sid 'Modify'
     [IO.Compression.ZipFile]::ExtractToDirectory($archive, $kit)
     $null = Get-PrivateTest
-    Invoke-LiveProbe $sid $password $test.targets
+    Invoke-LiveProbe $sid $password $targets
 } finally {
     $password.Dispose()
     if ($sid) { Disable-ProofAccount $sid }

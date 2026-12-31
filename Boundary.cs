@@ -55,15 +55,13 @@ public static class Boundary
     [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint result);
     [DllImport("advapi32.dll")] static extern uint LsaAddAccountRights(
         IntPtr handle, byte[] sid, Right[] list, uint count);
-    [DllImport("advapi32.dll")] static extern uint LsaRemoveAccountRights(
-        IntPtr handle, byte[] sid, byte all, Right[] list, uint count);
 
     static void Check(uint status)
     {
         if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
     }
 
-    public static void LocalOnly(SecurityIdentifier identity, bool install)
+    public static void LocalOnly(SecurityIdentifier identity)
     {
         byte[] sid = new byte[identity.BinaryLength];
         identity.GetBinaryForm(sid, 0);
@@ -79,11 +77,7 @@ public static class Boundary
                 rights[i].Length = (ushort)(names[i].Length * 2);
                 rights[i].Capacity = (ushort)(rights[i].Length + 2);
             }
-            if (install) Check(LsaAddAccountRights(policy, sid, rights, 2));
-            else {
-                uint status = LsaRemoveAccountRights(policy, sid, 0, rights, 2);
-                if (status != 0xc0000034) Check(status); // already absent
-            }
+            Check(LsaAddAccountRights(policy, sid, rights, 2));
         }
         finally {
             foreach (Right item in rights) Marshal.FreeHGlobal(item.Buffer);
