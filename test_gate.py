@@ -12,6 +12,37 @@ from unittest.mock import patch
 APP = Path(__file__).resolve().parent
 sys.path[:0] = [str(APP), str(APP.parent / "hermes")]
 from gate import Blocked, FILES, Gate
+import inventory
+import win32security
+
+
+class Inventory(unittest.TestCase):
+    def test_generic_and_inherit_only(self):
+        for group in ("S-1-2-0", "S-1-2-1", "S-1-5-32-545"):
+            sid = win32security.ConvertStringSidToSid(group)
+            for mask in (0x10000000, 0x80000000, 0x120089):
+                self.assertTrue(inventory.needs_boundary(((0, 8), mask, sid), False))
+                self.assertTrue(inventory.needs_boundary(((0, 16), mask, sid), True))
+                self.assertFalse(inventory.needs_boundary(((0, 16), mask, sid), False))
+
+    def test_object_and_callback_allow(self):
+        for kind in (5, 9, 11):
+            self.assertTrue(inventory.needs_boundary(((kind, 0), 0, None), False))
+
+    def test_target_must_stay_within_trees(self):
+        roots = [Path("C:/fixture")]
+        self.assertTrue(inventory.contained("C:/fixture/child", roots))
+        for path in ("C:/fixture/../out", "C:/fixture-two", "relative", "//server/share"):
+            self.assertFalse(inventory.contained(path, roots))
+
+    def test_nested_file_and_folder_are_probed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "child").mkdir()
+            (root / "child" / "sample.txt").write_bytes(b"test")
+            result = inventory.inventory([root])
+            self.assertEqual(result["items"], 2)
+            self.assertEqual(len(result["targets"]), 2)
 
 
 class Controls(unittest.TestCase):

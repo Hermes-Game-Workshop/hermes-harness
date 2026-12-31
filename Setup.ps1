@@ -113,6 +113,15 @@ function Disable-ProofAccount($Identity) {
     if ((Get-LocalUser -SID $Identity).Enabled) { throw 'STOP. The test account is still enabled.' }
 }
 
+function Test-RestoredAccess([string]$Path, $Identity, [string]$Saved) {
+    $acl = Get-Acl -LiteralPath $Path
+    $left = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference -eq $Identity -and $_.AccessControlType -eq 'Deny' })
+    if ($left.Count) { throw 'Worker denial still present. Keep the account disabled.' }
+    $old = [Security.AccessControl.RawSecurityDescriptor]::new($Saved)
+    return ($acl.GetSecurityDescriptorSddlForm('Access') -ceq $old.GetSddlForm('Access'))
+}
+
 function Invoke-LiveProbe($Identity, $Password, $Targets) {
     $exe = Join-Path $kit 'python\python.exe'
     $start = [Diagnostics.ProcessStartInfo]::new($exe, ('-I -B "{0}\app\probe.py"' -f $kit))
@@ -145,7 +154,8 @@ function Invoke-LiveProbe($Identity, $Password, $Targets) {
         } finally {
             Disable-ProofAccount $Identity
         }
-        $child.StandardInput.BaseStream.Write($bytes,0,$bytes.Length)
+        $sent = $child.StandardInput.BaseStream.WriteAsync($bytes,0,$bytes.Length)
+        if (!$sent.Wait(15000)) { throw 'Probe did not accept its inputs.' }
         $child.StandardInput.Close()
         if (!$child.WaitForExit(90000)) { throw 'Probe timed out.' }
         if ($child.ExitCode -ne 0) { throw "Isolated probe failed. Code $($child.ExitCode)." }
@@ -174,7 +184,7 @@ if ($Mode -eq 'SelfTest') {
             throw 'Worker deny did not propagate.'
         }
         Set-WorkerDeny $fixture $testId $true
-        if ((Get-Acl -LiteralPath $fixture).Sddl -ne $before) { throw 'ACL did not round trip.' }
+        if (!(Test-RestoredAccess $fixture $testId $before)) { throw 'ACL did not round trip.' }
         $guard = [Boundary]::CreateGuard()
         $child = $null
         try {
@@ -211,11 +221,14 @@ if ($Mode -eq 'Undo') {
     Disable-ProofAccount $sid
     if (Test-Path -LiteralPath $passFile) { Remove-Item -LiteralPath $passFile }
     $missing = 0
-    foreach ($entry in $previous.paths) {
+    $changed = 0
+    for ($i=0; $i -lt $previous.paths.Count; $i++) {
+        $entry = $previous.paths[$i]
         if (!(Test-Path -LiteralPath $entry -ErrorAction Stop)) { $missing++; continue }
         Set-WorkerDeny $entry $sid $true
+        if (!(Test-RestoredAccess $entry $sid $previous.saved[$i])) { $changed++ }
     }
-    Write-Output "Proof folder rules removed. $missing missing paths skipped. Worker disabled. Local-only logon restrictions retained."
+    Write-Output "Worker disabled. Local-only logon restrictions retained. $missing missing paths skipped. $changed changed access lists preserved."
     return
 }
 
@@ -235,6 +248,10 @@ if ($Mode -eq 'Audit') {
     return
 }
 
+$scope = @(Get-Content -LiteralPath "$PSScriptRoot\scope.txt" -Encoding UTF8)
+if (!$scope.Count -or (Compare-Object $scope $boundaries)) {
+    throw 'The permission boundaries changed after the audit. Stop and repeat the audit.'
+}
 if ($known -or (Test-Path -LiteralPath $base)) { throw 'Existing account or installation. Do not overwrite it.' }
 $archive = Join-Path $PSScriptRoot 'runtime.zip'
 Assert-PlainPath $archive

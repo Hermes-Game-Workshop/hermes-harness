@@ -1,4 +1,5 @@
 local.json
+scope.txt
 account.json
 passed.json
 *.zip

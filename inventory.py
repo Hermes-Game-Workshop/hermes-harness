@@ -7,7 +7,33 @@ import sys
 
 import win32security
 
-COMMON = {"S-1-1-0", "S-1-5-4", "S-1-5-11", "S-1-5-32-545", "S-1-5-113"}
+COMMON = {
+    "S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-4", "S-1-5-11", "S-1-5-15",
+    "S-1-5-32-545", "S-1-5-64-10", "S-1-5-113",
+}
+# Generic masks, DELETE / WRITE_DAC / WRITE_OWNER, and directory and file rights.
+ACCESS_MASK = 0xF00D0047
+
+
+def needs_boundary(ace, root):
+    kind, flags = ace[0]
+    if not root and flags & 16:
+        return False  # inherited, handled where the grant originates
+    if kind in (5, 9, 11):
+        return True  # conservatively include object and callback allow entries
+    return (kind == 0 and bool(ace[1] & ACCESS_MASK)
+            and win32security.ConvertSidToStringSid(ace[2]) in COMMON)
+
+
+def contained(link, roots):
+    link = link.removeprefix("\\\\?\\")
+    raw = Path(link)
+    if (not raw.is_absolute() or link.startswith("\\\\") or ".." in raw.parts
+            or len(raw.drive) != 2):
+        return False
+    target = Path(os.path.normpath(link))
+    # Only accept local targets that are part of the independent directory walk.
+    return any(target.is_relative_to(root) for root in roots)
 
 
 def broad_grant(sd, root):
@@ -15,11 +41,7 @@ def broad_grant(sd, root):
     if dacl is None:
         raise ValueError("null access list")
     for i in range(dacl.GetAceCount()):
-        ace = dacl.GetAce(i)
-        kind, flags = ace[0]
-        if kind != 0 or (not root and flags & 16):
-            continue
-        if win32security.ConvertSidToStringSid(ace[-1]) in COMMON and ace[1] & 0xD0047:
+        if needs_boundary(dacl.GetAce(i), root):
             return True
     return False
 
@@ -47,10 +69,7 @@ def inventory(roots):
                         # if its destination is independently inventoried.
                         if not entry.is_junction():
                             raise ValueError("unverified reparse point")
-                        link = os.readlink(entry.path).removeprefix("\\\\?\\")
-                        if link.startswith("\\\\") or not Path(link).is_absolute():
-                            raise ValueError("nonlocal junction")
-                        if not any(Path(link).is_relative_to(p) for p in roots):
+                        if not contained(os.readlink(entry.path), roots):
                             raise ValueError("junction outside inventory")
                         links += 1
                         continue

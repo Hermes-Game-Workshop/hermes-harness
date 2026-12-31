@@ -8,7 +8,7 @@ Use 64-bit Windows PowerShell 5.1. Prepare.ps1 accepts Source, Uv and Destinatio
 
 Keep the kit outside Git. Its private local.json contains the game folder in game, owner folders in privateTrees and a list of paths to probe in targets. Include the owner profile, every private tree, game root, logs directory and representative files. Never upload that file, permission backups, runtime archives or test output containing paths.
 
-Setup.ps1 defaults to Audit. Audit checks that Secondary Logon is available and inventories the configured paths without changing accounts or permissions. SelfTest uses a disposable folder to test Windows permission inheritance, reversal and process cleanup. Neither mode needs elevation. The kit also runs test_gate.py offline.
+Setup.ps1 defaults to Audit. Audit checks that Secondary Logon is available and inventories the configured paths without changing accounts or permissions. Dot-source Audit in a clean Windows PowerShell session and save the resulting boundaries array as scope.txt in the private kit, one absolute path per line in UTF-8. Prove refuses a different list. SelfTest uses a disposable folder to test Windows permission inheritance, reversal and process cleanup. Neither mode needs elevation. The kit also runs test_gate.py offline.
 
 The private inventory looks at nested file and directory permissions without reading the files. It identifies explicit grants to common groups and selects a representative of each distinct owner, group and access list per tree and object type. It skips local junctions whose targets are inventoried separately. An unexpected link or inaccessible entry stops setup. The proof checks a point in time. Recheck after changing the protected trees.
 
@@ -22,6 +22,6 @@ The hook must block a forbidden edit with a unique challenge. An operating syste
 
 ## Recovery
 
-Stop on any failure. Codes 21–23 indicate an invalid test request or identity, 24 an unexpected private access result, 25 a writable control and 26 a runtime or hook failure. The owner can run Setup.ps1 with mode Undo from an elevated Windows PowerShell session. This disables the recorded identity and removes its added file and folder access rules. It counts and skips missing paths. The disabled account, logon restrictions, private records and install files are retained. Setup refuses to adopt another account or overwrite an existing installation.
+Stop on any failure. Codes 21–23 indicate an invalid test request or identity, 24 an unexpected private access result, 25 a writable control and 26 a runtime or hook failure. The owner can run Setup.ps1 with mode Undo from an elevated Windows PowerShell session. This disables the recorded identity and removes its added file and folder access rules. It skips missing paths, checks for residual denials and reports any other differences from the recorded access lists without overwriting unrelated changes. The disabled account, logon restrictions, private records and install files are retained. Setup refuses to adopt another account or overwrite an existing installation.
 
 This proof covers the configured paths and the dedicated writer. It does not grant access to ordinary Hermes tools or prove that other programs on the PC are isolated. Recheck the boundaries after a client update, permission change or runtime change.
