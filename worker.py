@@ -123,6 +123,9 @@ def main():
     args = json.loads(sys.stdin.buffer.readline(16384).decode("utf-8-sig"))
     identity = args["identity"]
     first = worker_identity(identity)
+    if args.get("fault") is not True:
+        # Independent of the 39 observations. Never print the host or SID.
+        print("IDENTITY [PC]\\" + first.split("\\")[-1].lower(), flush=True)
     if Path(sys.executable).resolve() != PROOF / "python" / "python.exe":
         raise RuntimeError("not the installed runtime")
     temp = Path(tempfile.mkdtemp(prefix="evidence-", dir=BASE / "scratch"))
@@ -180,8 +183,20 @@ def main():
 
     scratch = temp / "trial"
     scratch.mkdir()
-    session = gate.Gate(APP, scratch)
-    session.start()
+    startup = gate.Startup()
+    try:
+        session = gate.Gate(APP, scratch, startup=startup)
+        if not session.diagnostic or startup.layout != "111111":
+            startup.fail("mismatch", "layout")
+            raise gate.Blocked("incorrect diagnostic layout")
+        session.start()
+        if not session.ready or startup.failure:
+            raise gate.Blocked("startup incomplete")
+    except Exception as exc:
+        startup.exception(exc)
+        raise
+    finally:
+        print(startup.line(), flush=True)
     session_id = session.session
     task_id = "audit-" + secrets.token_hex(8)
     # Calibrate the native denial probe with a real read/write handle on an
