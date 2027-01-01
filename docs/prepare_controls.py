@@ -99,6 +99,18 @@ def render(docs, pins):
     return text.encode("utf8")
 
 
+def maintenance_sources(first, second):
+    """Account for an identical Windows document in a replay from the combined tree."""
+    name = "docs/step-1.md"
+    if name not in second:
+        return second
+    require(first.get(name) == second[name] and
+            blob(second[name]) == "39ca561a0d971a264c3032dde0fa82519226a9c9",
+            "Shared Windows documentation is different")
+    # Always take this byte-identical path from the original Windows parent.
+    return {k:v for k,v in second.items() if k != name}
+
+
 def assemble(repo, maintenance):
     """Exact owner proposal for the existing README-only base. No other base is assumed."""
     require(gate.checked_sha(maintenance), "Invalid maintenance revision")
@@ -106,6 +118,7 @@ def assemble(repo, maintenance):
         git(repo, "merge-base", "--is-ancestor", BASE, source)
     git(repo, "merge-base", "--is-ancestor", PREP, maintenance)
     base, first, second = [get_tree(repo, ref) for ref in (BASE, WINDOWS, maintenance)]
+    second = maintenance_sources(first, second)
     prepared = get_tree(repo, PREP)
     changed = {path for path in prepared.keys() | second.keys() if prepared.get(path) != second.get(path)}
     require(changed <= MAINTENANCE_PATHS and prepared.keys() <= second.keys(), "Unexpected maintenance input")

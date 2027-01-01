@@ -1,6 +1,8 @@
 # Owner-maintained verification. Rebuild only from reviewed inputs.
 name: Verify harness
 'on':
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, edited, ready_for_review]
@@ -8,6 +10,7 @@ permissions: {}
 
 jobs:
   baseline:
+    if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -22,12 +25,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: candidate
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Proof ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
         run: |
           python3 -I -S -B - <<'PY'
-          """Trusted workflow source. The offline assembler supplies immutable pins."""
+          """Reviewed CodeQL maintenance and ordinary-task guard, embedded in both verification jobs."""
           from hashlib import sha256
           import json
           import os
@@ -37,13 +40,13 @@ jobs:
           import sys
 
           HARNESS = "Hermes-Game-Workshop/hermes-harness"
-          FOREVER = "Hermes-Game-Workshop/forever"
-          IDS = {HARNESS: 1518873128, FOREVER: 1518998629}
+          IDS = {HARNESS: 1518873128}
           OWNER = 286852681
           BOT = 375829058
           WORKFLOW = ".github/workflows/verify.yml"
-          PROOF = "docs/owner-proof.md"
-          PROOF_TEXT = b"Owner-only merge verification.\n"
+          SCAN = ".github/workflows/codeql.yml"
+          NOTICE = "Checks changed — Default CodeQL has no language on the README-only base. Require four scans and verify the shared Step 1 document against its original Git object during replay."
+          FOLLOWUP = "4feb55954a4554a7ed52382df4c7cfe0b20b0b64"
           INSTRUCTIONS = {"AGENTS.md", "CLAUDE.md", ".github/CODEOWNERS"}
 
 
@@ -94,6 +97,19 @@ jobs:
                       "Invalid instructions or ownership")
 
 
+          def safe_sources(entries):
+              # Buildless C# can still evaluate restore metadata. Reject it on both paths.
+              reserved = {"nuget.config", "global.json", "project.json", "project.assets.json",
+                          "packages.config", "packages.lock.json", "dotnet-tools.json", "nuget.targets"}
+              for path in entries:
+                  parts = path.casefold().split("/")
+                  require(not any(p.endswith(".cs") for p in parts[:-1]), "C# directory in input")
+                  require(not any(p in reserved or p.endswith(("proj", ".sln", ".slnx", ".slnf", ".rsp",
+                                 ".props", ".targets", ".tasks", ".msbuild", ".nuget.config", ".nupkg"))
+                                 or p.startswith(("directory.build.", "directory.packages.", "msbuild."))
+                                 for p in parts), "Restore or build input requires owner maintenance")
+
+
           def attest(pins, event, environ):
               repo = pins["repo"]
               pr = event["pull_request"]
@@ -111,8 +127,10 @@ jobs:
                       git("candidate", "show", "-s", "--format=%P", "HEAD").decode().split() == [base, head],
                       "Base, head or merge changed. Retest required.")
               before, after = tree("trusted"), tree("candidate")
-              require({p for p in after if p.casefold().startswith(".github/workflows/")} == {WORKFLOW}
-                      and after[WORKFLOW][0] == "100644", "Unexpected executable workflow")
+              allowed = {WORKFLOW, SCAN}
+              require({p for p in after if p.casefold().startswith(".github/workflows/")} == allowed
+                      and all(after[p][0] == "100644" for p in allowed), "Unexpected executable workflow")
+              safe_sources(after)
               instructions("candidate", after)
               if repo == HARNESS and base == pins["base"]:
                   require(set(before) == {"README.md"} and after.get("README.md") == before["README.md"],
@@ -125,10 +143,11 @@ jobs:
                           event["action"] in ("synchronize", "edited", "ready_for_review", "reopened"),
                           "Owner maintenance event required")
                   first = (pr.get("body") or "").split("\n", 1)[0].removesuffix("\r")
-                  require(first.startswith("Checks changed — ") and first.isprintable() and
-                          any(c.isalnum() for c in first[len("Checks changed — "):]), "Missing check-change reason")
-                  parents = git("candidate", "show", "-s", "--format=%P", head).decode().split()
-                  require(parents == [pins["maintenance"], pins["windows"]] and
+                  require(first == NOTICE, "Missing CodeQL check-change reason")
+                  def parents(oid):
+                      return git("candidate", "show", "-s", "--format=%P", oid).decode().split()
+                  require(parents(head) == [FOLLOWUP] and
+                          parents(FOLLOWUP) == [pins["maintenance"], pins["windows"]] and
                           git("candidate", "rev-parse", head + "^{tree}") == git("candidate", "rev-parse", "HEAD^{tree}"),
                           "Wrong maintenance parents or tree")
                   require({"policy.py", "task.json", "test_gate.py", "test_dispatch_policy.py",
@@ -137,15 +156,8 @@ jobs:
                   return "initial"
 
               instructions("trusted", before)
-              require(before.get(WORKFLOW) == after[WORKFLOW] and
+              require(all(before.get(p) == after[p] for p in allowed) and
                       pr["head"]["ref"].startswith("task/"), "Owner maintenance or fresh task needed")
-              if repo == FOREVER:
-                  require(manifest(before) == pins["digest"] and PROOF not in before and
-                          set(after) == set(before) | {PROOF} and all(after[k] == v for k, v in before.items()) and
-                          after[PROOF][0] == "100644" and
-                          git("candidate", "cat-file", "blob", after[PROOF][1]) == PROOF_TEXT,
-                          "Only the exact Forever permission check is admitted")
-                  return "proof"
               return "ordinary"
 
 
@@ -161,10 +173,11 @@ jobs:
                   subprocess.run([sys.executable, "-I", "-S", "-B", "-"], input=script, check=True, timeout=170)
               print("Verified", mode, job, "on", os.environ["GITHUB_SHA"])
 
-          run({"base":"24a063cc9cc658477062b03a3aa87e9b6f8d874c","digest":"5a16136dbe47364e379c558aa55945575e95e94c6ea46d2971e6c5f421dbbfb0","maintenance":"6f5ac445b9ba6c701838c4c07cd9f413d4e9dcbb","repo":"Hermes-Game-Workshop/hermes-harness","windows":"a71f568449295f9baf9843bd055f506112131263"}, "baseline")
+          run({"base":"24a063cc9cc658477062b03a3aa87e9b6f8d874c","digest":"9748a27e387d96ea168b78f478eecdde067f79daf3dfceb085f5e0e8798904a6","maintenance":"6f5ac445b9ba6c701838c4c07cd9f413d4e9dcbb","repo":"Hermes-Game-Workshop/hermes-harness","windows":"a71f568449295f9baf9843bd055f506112131263"}, "baseline")
           PY
 
   windows_policy:
+    if: ${{ github.event_name == 'pull_request' }}
     needs: baseline
     runs-on: windows-latest
     timeout-minutes: 5
@@ -180,13 +193,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: candidate
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Proof ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
         run: |
           $OutputEncoding = [Text.UTF8Encoding]::new($false)
           @'
-          """Trusted workflow source. The offline assembler supplies immutable pins."""
+          """Reviewed CodeQL maintenance and ordinary-task guard, embedded in both verification jobs."""
           from hashlib import sha256
           import json
           import os
@@ -196,13 +209,13 @@ jobs:
           import sys
 
           HARNESS = "Hermes-Game-Workshop/hermes-harness"
-          FOREVER = "Hermes-Game-Workshop/forever"
-          IDS = {HARNESS: 1518873128, FOREVER: 1518998629}
+          IDS = {HARNESS: 1518873128}
           OWNER = 286852681
           BOT = 375829058
           WORKFLOW = ".github/workflows/verify.yml"
-          PROOF = "docs/owner-proof.md"
-          PROOF_TEXT = b"Owner-only merge verification.\n"
+          SCAN = ".github/workflows/codeql.yml"
+          NOTICE = "Checks changed — Default CodeQL has no language on the README-only base. Require four scans and verify the shared Step 1 document against its original Git object during replay."
+          FOLLOWUP = "4feb55954a4554a7ed52382df4c7cfe0b20b0b64"
           INSTRUCTIONS = {"AGENTS.md", "CLAUDE.md", ".github/CODEOWNERS"}
 
 
@@ -253,6 +266,19 @@ jobs:
                       "Invalid instructions or ownership")
 
 
+          def safe_sources(entries):
+              # Buildless C# can still evaluate restore metadata. Reject it on both paths.
+              reserved = {"nuget.config", "global.json", "project.json", "project.assets.json",
+                          "packages.config", "packages.lock.json", "dotnet-tools.json", "nuget.targets"}
+              for path in entries:
+                  parts = path.casefold().split("/")
+                  require(not any(p.endswith(".cs") for p in parts[:-1]), "C# directory in input")
+                  require(not any(p in reserved or p.endswith(("proj", ".sln", ".slnx", ".slnf", ".rsp",
+                                 ".props", ".targets", ".tasks", ".msbuild", ".nuget.config", ".nupkg"))
+                                 or p.startswith(("directory.build.", "directory.packages.", "msbuild."))
+                                 for p in parts), "Restore or build input requires owner maintenance")
+
+
           def attest(pins, event, environ):
               repo = pins["repo"]
               pr = event["pull_request"]
@@ -270,8 +296,10 @@ jobs:
                       git("candidate", "show", "-s", "--format=%P", "HEAD").decode().split() == [base, head],
                       "Base, head or merge changed. Retest required.")
               before, after = tree("trusted"), tree("candidate")
-              require({p for p in after if p.casefold().startswith(".github/workflows/")} == {WORKFLOW}
-                      and after[WORKFLOW][0] == "100644", "Unexpected executable workflow")
+              allowed = {WORKFLOW, SCAN}
+              require({p for p in after if p.casefold().startswith(".github/workflows/")} == allowed
+                      and all(after[p][0] == "100644" for p in allowed), "Unexpected executable workflow")
+              safe_sources(after)
               instructions("candidate", after)
               if repo == HARNESS and base == pins["base"]:
                   require(set(before) == {"README.md"} and after.get("README.md") == before["README.md"],
@@ -284,10 +312,11 @@ jobs:
                           event["action"] in ("synchronize", "edited", "ready_for_review", "reopened"),
                           "Owner maintenance event required")
                   first = (pr.get("body") or "").split("\n", 1)[0].removesuffix("\r")
-                  require(first.startswith("Checks changed — ") and first.isprintable() and
-                          any(c.isalnum() for c in first[len("Checks changed — "):]), "Missing check-change reason")
-                  parents = git("candidate", "show", "-s", "--format=%P", head).decode().split()
-                  require(parents == [pins["maintenance"], pins["windows"]] and
+                  require(first == NOTICE, "Missing CodeQL check-change reason")
+                  def parents(oid):
+                      return git("candidate", "show", "-s", "--format=%P", oid).decode().split()
+                  require(parents(head) == [FOLLOWUP] and
+                          parents(FOLLOWUP) == [pins["maintenance"], pins["windows"]] and
                           git("candidate", "rev-parse", head + "^{tree}") == git("candidate", "rev-parse", "HEAD^{tree}"),
                           "Wrong maintenance parents or tree")
                   require({"policy.py", "task.json", "test_gate.py", "test_dispatch_policy.py",
@@ -296,15 +325,8 @@ jobs:
                   return "initial"
 
               instructions("trusted", before)
-              require(before.get(WORKFLOW) == after[WORKFLOW] and
+              require(all(before.get(p) == after[p] for p in allowed) and
                       pr["head"]["ref"].startswith("task/"), "Owner maintenance or fresh task needed")
-              if repo == FOREVER:
-                  require(manifest(before) == pins["digest"] and PROOF not in before and
-                          set(after) == set(before) | {PROOF} and all(after[k] == v for k, v in before.items()) and
-                          after[PROOF][0] == "100644" and
-                          git("candidate", "cat-file", "blob", after[PROOF][1]) == PROOF_TEXT,
-                          "Only the exact Forever permission check is admitted")
-                  return "proof"
               return "ordinary"
 
 
@@ -320,18 +342,27 @@ jobs:
                   subprocess.run([sys.executable, "-I", "-S", "-B", "-"], input=script, check=True, timeout=170)
               print("Verified", mode, job, "on", os.environ["GITHUB_SHA"])
 
-          run({"base":"24a063cc9cc658477062b03a3aa87e9b6f8d874c","digest":"5a16136dbe47364e379c558aa55945575e95e94c6ea46d2971e6c5f421dbbfb0","maintenance":"6f5ac445b9ba6c701838c4c07cd9f413d4e9dcbb","repo":"Hermes-Game-Workshop/hermes-harness","windows":"a71f568449295f9baf9843bd055f506112131263"}, "windows_policy")
+          run({"base":"24a063cc9cc658477062b03a3aa87e9b6f8d874c","digest":"9748a27e387d96ea168b78f478eecdde067f79daf3dfceb085f5e0e8798904a6","maintenance":"6f5ac445b9ba6c701838c4c07cd9f413d4e9dcbb","repo":"Hermes-Game-Workshop/hermes-harness","windows":"a71f568449295f9baf9843bd055f506112131263"}, "windows_policy")
           '@ | python -X utf8 -I -S -B -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+  codeql:
+    needs: baseline
+    if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && needs.baseline.result == 'success')) }}
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+
   verify:
     name: verify
-    if: ${{ always() }}
-    needs: [baseline, windows_policy]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [baseline, windows_policy, codeql]
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 7
     permissions:
       pull-requests: read
+      security-events: read
     steps:
       - name: Proof ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
@@ -340,16 +371,56 @@ jobs:
         with:
           script: |
             const results = JSON.parse(process.env.RESULTS)
-            const required = ['baseline', 'windows_policy']
+            const required = ['baseline', 'windows_policy', 'codeql']
             if (Object.keys(results).length !== required.length ||
                 !required.every(id => results[id]?.result === 'success')) {
               throw Error('A required job failed, was skipped or is missing')
             }
             const event = context.payload.pull_request
+            const outputs = results.codeql.outputs
+            const targets = {actions: 'actions', python: 'python', javascript: 'javascript-typescript', csharp: 'csharp'}
+            const uploads = new Set()
+            const reports = new Set()
+            const env = process.env
+            const ref = 'refs/pull/' + event.number + '/merge'
+            if (env.GITHUB_REF !== ref || env.GITHUB_EVENT_NAME !== 'pull_request' ||
+                Object.keys(outputs).length !== 4) throw Error('Wrong scan context')
+            async function checkLanguage(key, lang) {
+              const [language, id, source, commit, run, attempt] = JSON.parse(outputs[key])
+              if (language !== lang || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id || '') ||
+                  uploads.has(id) || source !== ref || commit !== context.sha ||
+                  run !== env.GITHUB_RUN_ID || attempt !== env.GITHUB_RUN_ATTEMPT) {
+                throw Error('Stale, missing or duplicate scan receipt. Re-run all jobs.')
+              }
+              uploads.add(id)
+              for (let i = 0; i < 8; ++i) {
+                const {data} = await github.request('GET /repos/{owner}/{repo}/code-scanning/analyses', {
+                  ...context.repo, sarif_id: id, per_page: 100
+                })
+                if (Array.isArray(data) && data.length === 0) {
+                  await new Promise(resolve => setTimeout(resolve, 4000))
+                  continue
+                }
+                if (!Array.isArray(data) || data.length !== 1) throw Error('Ambiguous CodeQL report')
+                const row = data[0]
+                const category = '/language:' + lang
+                if (row.tool?.name !== 'CodeQL' || row.sarif_id !== id || row.commit_sha !== context.sha ||
+                    row.ref !== ref || ![category, category+'/'].includes(row.category) ||
+                    row.error !== '' || !(Number.isInteger(row.rules_count) && row.rules_count > 0) ||
+                    !Number.isInteger(row.id) || row.id < 1 || reports.has(row.id)) {
+                  throw Error('Unverified CodeQL analysis for ' + lang)
+                }
+                reports.add(row.id)
+                core.info('Verified ' + lang + ' CodeQL analysis ' + row.id)
+                return
+              }
+              throw Error('No processed CodeQL analysis for ' + lang)
+            }
+            for (const [key, lang] of Object.entries(targets)) await checkLanguage(key, lang)
             const {data: current} = await github.rest.pulls.get({
               ...context.repo, pull_number: event.number
             })
-            if (current.state !== 'open' || current.base.ref !== 'main' ||
+            if (current.state !== 'open' || current.draft !== false || current.base.ref !== 'main' ||
                 current.head.repo?.id !== context.payload.repository.id ||
                 current.base.sha !== event.base.sha || current.head.sha !== event.head.sha ||
                 current.merge_commit_sha !== context.sha || current.body !== event.body) {

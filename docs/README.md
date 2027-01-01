@@ -1,4 +1,6 @@
-# Step 2 proposal for review
+# Step 2 · review record
+
+**Current procedure.** Start with [CodeQL verification](codeql/README.md). The owner removed the old executable discussion workflow and published the initial verifier on the maintenance branch. The earlier proposal and setup notes below are historical. Keep the Claude draft inactive.
 
 **Inactive proposal.** Files here have no authority to start a workflow, review a change or merge it. The checks need an independently reviewed base. Changes to the active workflows and the controls they invoke belong to separate owner maintenance.
 

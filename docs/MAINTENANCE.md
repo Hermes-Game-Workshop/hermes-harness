@@ -1,4 +1,6 @@
-# First trusted checks
+# First trusted checks · original installation
+
+**Historical procedure.** The owner published the initial verification change and retired the executable discussion workflow. The follow-up [CodeQL procedure](codeql/README.md) now governs this branch. It uses two protected workflows and requires four uploaded results. The initial default setup described below found no supported language on the original base.
 
 **Review only. Do not merge either open request as it stands.** The harness base contains a README. The existing discussion workflow in the maintenance branch is the earlier diff-only version. The owner proposal omits it. The reviewed full-source proposal stays in docs until separate activation. Direct, read-only Claude Code review remains available locally.
 
