@@ -1,0 +1,80 @@
+# Inert draft. Requires an owner-reviewed base with the CI scripts already installed.
+name: Verify harness
+'on':
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+permissions: {}
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare the exact merge and trusted base
+        run: python3 -I -B trusted/.github/ci/baseline.py
+
+  windows_policy:
+    needs: baseline
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - name: Exercise policy with synthetic requests on hosted Windows
+        run: python -I -S -B trusted/.github/ci/windows_policy.py
+
+  verify:
+    name: verify
+    if: ${{ always() }}
+    needs: [baseline, windows_policy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Require complete results and the current proposal
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        with:
+          script: |
+            const results = JSON.parse(process.env.RESULTS)
+            const required = ['baseline', 'windows_policy']
+            if (Object.keys(results).length !== required.length ||
+                !required.every(id => results[id]?.result === 'success')) {
+              throw Error('A required job failed, was skipped or is missing')
+            }
+            const event = context.payload.pull_request
+            const {data: current} = await github.rest.pulls.get({
+              ...context.repo, pull_number: event.number
+            })
+            if (current.state !== 'open' || current.base.ref !== 'main' ||
+                current.head.repo?.id !== context.payload.repository.id ||
+                current.base.sha !== event.base.sha || current.head.sha !== event.head.sha ||
+                current.merge_commit_sha !== context.sha || current.body !== event.body) {
+              throw Error('Proposal or revision changed. Retest required.')
+            }
