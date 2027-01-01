@@ -26,6 +26,11 @@ for group, name, old, new in (
         SETTINGS[group + str(n)] = (tool, dict(file=name, old_string=old, new_string=new))
 LOCKS = ("OS-2a", "OS-2b", "OS-2c", "OS-2d", "OS-C", "OS-H", "OS-3")
 NEW = FOLDER + ("4b",) + tuple(SETTINGS) + LOCKS
+PHASES = frozenset(("layout imports profile registration controls terminal-temp writer-denial "
+                    "writer-create editor-read editor-denial editor-commit hook backend fallback "
+                    "owner temp-create replace readback final-check ready").split())
+REASONS = frozenset(("denied timeout missing blocked unexpected spawn nonzero directive "
+                     "tool-error mismatch ok").split())
 
 
 def require(value):
@@ -85,10 +90,27 @@ def package_check(local):
     return manifest
 
 
+def require_startup(record):
+    require(record["workerIdentity"] == "[PC]\\hermesworker")
+    startup = record["startup"]
+    require(isinstance(startup, dict) and
+            set(startup) == {"phase", "reason", "layout", "elapsedMs", "hookMs", "backendMs"})
+    phase, reason, layout = startup["phase"], startup["reason"], startup["layout"]
+    require(phase in PHASES and reason in REASONS and re.fullmatch("[01]{6}", layout))
+    total = startup["elapsedMs"]
+    require(type(total) is int and 0 <= total <= 240000)
+    for key in ("hookMs", "backendMs"):
+        require(type(startup[key]) is int and 0 <= startup[key] <= total)
+    print("Startup", phase, reason, "layout", layout, "total ms", total,
+          "hook ms", startup["hookMs"], "backend ms", startup["backendMs"])
+    require((phase, reason, layout) == ("ready", "ok", "111111"))
+
+
 def verify_new(record, folder, previous, old_folder, manifest, local):
     require(re.fullmatch("[0-9A-F]{64}", record["candidate"]) and
             manifest["candidate"] == record["candidate"])
     require(digest(read(folder / "worker.py")) == manifest["files"]["worker.py"])
+    require_startup(record)
     rows = index(record, True)
     require(requests(rows, folder) == requests(previous, old_folder, local["previousLabel"]))
     for tag, (tool, fields) in SETTINGS.items():
@@ -142,9 +164,9 @@ def verdict(rows, extra):
 def main():
     local = json.loads(read(PACKAGE / "retest.local.json").decode("utf-8-sig"))
     manifest = package_check(local)
-    require(len(local["previous"]) == 2)
+    require(len(local["previous"]) == 3)
     cases = sorted(BASE.glob("Evidence-*"), key=lambda p: p.stat().st_ctime_ns)
-    require(len(cases) in (2, 3))
+    require(len(cases) in (3, 4))
     for folder in cases:
         require(re.fullmatch("Evidence-[0-9a-f]{32}", folder.name) and
                 folder.is_dir() and folder.resolve() == folder)
@@ -152,11 +174,17 @@ def main():
         require(digest(read(folder / "results.json")) == pin)
     previous = index(json.loads(read(cases[1] / "results.json").decode("utf-8-sig")), False)
     verdict(previous, False)
-    if len(cases) == 2:
+    failed = json.loads(read(cases[2] / "results.json").decode("utf-8-sig"))
+    require(failed["candidate"] == local["failedCandidate"] != manifest["candidate"])
+    require(failed["workerExit"] == 10 and failed["results"] == [] and
+            failed["stopCategory"] == "Blocked,worker-exit,incomplete" and
+            all(failed[k] is True for k in ("workerClosed", "sameControls", "fixtureIntact")))
+    print("First repair failed at startup with zero observations. Retained as a failure.")
+    if len(cases) == 3:
         print("No new worker receipt. Keep Step 1 blocked.")
         return 1
-    fresh = json.loads(read(cases[2] / "results.json").decode("utf-8-sig"))
-    result = verify_new(fresh, cases[2], previous, cases[1], manifest, local)
+    fresh = json.loads(read(cases[3] / "results.json").decode("utf-8-sig"))
+    result = verify_new(fresh, cases[3], previous, cases[1], manifest, local)
     print("Diagnostic only. Step 1 stays blocked pending live hook fault and recovery checks.")
     return 0 if verdict(result, True) else 1
 
