@@ -10,3 +10,8 @@ runtime/
 scratch/
 interpreters/
 locked.txt
+retest.local.json
+manifest.json
+pending.json
+results.json
+Evidence-*/
