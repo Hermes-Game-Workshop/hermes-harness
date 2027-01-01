@@ -2,7 +2,9 @@
 
 **Inactive proposal.** Files here have no authority to start a workflow, review a change or merge it. The checks need an independently reviewed base. Changes to the active workflows and the controls they invoke belong to separate owner maintenance.
 
-**Do not merge this branch as it stands.** The existing file under .github/workflows would activate the earlier diff-only workflow on main. The owner must replace it with the reviewed implementation before merging. The earlier discussion notes describe that superseded proposal. The draft here supplies full source as data and refuses incomplete input.
+**Do not merge this branch as it stands.** The existing file under .github/workflows would activate the earlier diff-only workflow on main. The initial owner proposal omits that workflow. The earlier discussion notes describe the superseded approach. The full-source discussion draft stays inactive until separate owner maintenance.
+
+Start with [First trusted checks](MAINTENANCE.md). The generated maintenance proposal leaves the discussion workflow inactive and includes a narrow first-run check. Keep the generated outputs and ownership evidence private.
 
 ## What the draft would check
 
@@ -10,7 +12,7 @@
 | --- | --- | --- |
 | [`CODEOWNERS.proposed`](CODEOWNERS.proposed) | `.github/CODEOWNERS` in each repository | Assign every path, including this file, to the owner. GitHub [uses the base branch](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners). |
 | [Discussion workflow](claude-discussion.yml) | `.github/workflows/claude-discussion.yml` in the harness | Give Claude the complete public source at the requested revision as text. A separate trusted job posts the answer. |
-| [Verification workflow](verify.yml) | `.github/workflows/verify.yml` in the harness | Check same-repository, machine-authored requests to main. Run the final job named `verify` even after a dependency fails. |
+| [Verification template](verify.yml) | Input for the [offline assembler](prepare_controls.py) | Generate the exact workflow separately for each repository. The harness template alone cannot seed a trusted base. |
 | [Base checks](baseline.py) | `.github/ci/baseline.py` in the harness | Check the two merge parents, read whole Git objects, validate both instruction files and ownership, compare old and new file modes and contents. |
 | [Windows policy checks](windows_policy.py) | `.github/ci/windows_policy.py` in the harness | Run 38 synthetic cases against the unchanged policy blob on hosted Windows. No real account, installation, private path or subscription is needed. |
 | [Settings assessment](protections.py) and [CI tests](test_step2.py) | Local review tools | Assess saved settings and exercise the proposal offline. |
@@ -48,6 +50,7 @@ The workflow tests use Python, PyYAML and Node. They execute inline JavaScript, 
 
 ```text
 python -I -B test_step2.py
+python -I -B test_maintenance.py
 python -I -B test_discussion.py
 python -I -B test_outgoing.py <trusted-scanner-executable>
 python -I -B protections.py <saved-settings.json>
