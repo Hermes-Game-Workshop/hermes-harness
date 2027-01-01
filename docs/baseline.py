@@ -14,7 +14,9 @@ CONTROLS = {
     "policy.py", "gate.py", "test_gate.py", "test_dispatch_policy.py", "task.json", "handoff.json", "decisions.md",
     "probe.py", "inventory.py", "setup.ps1", "prepare.ps1", "run-setup.cmd", "boundary.cs",
     "stage-retest.ps1", "retest.ps1", "run-retest.cmd", "worker.py", "check_evidence.py",
-    "test_retest.py", "test-receipt.ps1",
+    "test_retest.py", "test-receipt.ps1", ".gitignore",
+    "resume.py", "continuity.py", "check_continuity.py", "test_continuity.py", "processwitness.cs",
+    "continuity.ps1", "stage-continuity.ps1", "test-continuity.ps1",
 }
 CHECK = re.compile(r"(^|[./_-])(tests?|checks?|specs?|verify|lint|ci|fixtures?|coverage|"
                    r"busted|luacheckrc|pytest|conftest|tox|makefile|pyproject)([./_-]|$)", re.I)
@@ -59,7 +61,22 @@ def instructions(agents, adapter, owners):
 
 def protected(path):
     name = path.casefold()
-    return name in CONTROLS or name.startswith((".github/", "ci/", ".githooks/"))
+    parts = name.split("/")
+    return (name in CONTROLS or name.startswith((".github/", "ci/", ".githooks/"))
+            or any(p in {".github", ".git", ".githooks", "agents.md", "claude.md",
+                         ".gitattributes", ".gitmodules", "codeowners"} for p in parts)
+            or name.startswith("docs/") and name.endswith((".py", ".ps1", ".yml", ".yaml", ".cjs",
+                                                            ".js", ".cmd", ".cs", ".proposed")))
+
+
+def ordinary_paths(before, after):
+    """Publication and control code requires the separate owner procedure."""
+    for path in before.keys() | after.keys():
+        if before.get(path) == after.get(path):
+            continue
+        require(not protected(path) and
+                (path.startswith("docs/tasks/") and path.endswith(".md") or path.startswith("tests/")),
+                "This path needs owner maintenance")
 
 
 def compare(before, after, body):
@@ -103,6 +120,7 @@ def main():
     before = parse_tree(git("trusted", "ls-tree", "-rz", base))
     after = parse_tree(git("candidate", "ls-tree", "-rz", merge))
     compare(before, after, event["pull_request"]["body"])
+    ordinary_paths(before, after)
     for directory, tree in (("trusted", before), ("candidate", after)):
         instructions(*(git(directory, "cat-file", "blob", tree[path][1]).decode("utf-8")
                        for path in ("AGENTS.md", "CLAUDE.md", ".github/CODEOWNERS")))
