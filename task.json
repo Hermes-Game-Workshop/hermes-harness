@@ -1,0 +1,7 @@
+{
+  "id": "step-1-isolation-proof",
+  "revision": "1",
+  "approved": true,
+  "files": ["witness.txt"],
+  "purpose": "Run disposable Windows isolation tests only. No project access."
+}
