@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = Path(__file__).resolve().parent
 if __name__ == "__main__":
@@ -35,6 +36,47 @@ PROFILE_FILES = ("config.yaml", "shell-hooks-allowlist.json")
 
 class Blocked(Exception):
     pass
+
+
+class Startup:
+    """First failure only. Untrusted exception text never goes into the receipt."""
+    def __init__(self):
+        self.started = time.monotonic()
+        self.phase = "layout"
+        self.failure = None
+        self.layout = "000000"
+        self.timings = {"hook": 0, "backend": 0}
+
+    def fail(self, reason, stage=None):
+        if self.failure is None:
+            self.failure = (stage or self.phase, reason)
+
+    def exception(self, error):
+        reason = ("timeout" if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) else
+                  "denied" if isinstance(error, PermissionError) or getattr(error, "winerror", 0) == 5 else
+                  "missing" if isinstance(error, FileNotFoundError) else
+                  "blocked" if isinstance(error, Blocked) else "unexpected")
+        self.fail(reason)
+
+    @contextmanager
+    def during(self, stage):
+        previous, self.phase = self.phase, stage
+        t = time.monotonic()
+        try:
+            yield
+        except Exception as exc:
+            self.exception(exc)
+            raise
+        finally:
+            if stage in self.timings:
+                self.timings[stage] += int(1000 * (time.monotonic() - t))
+            self.phase = previous
+
+    def line(self):
+        phase, reason = self.failure or ("ready", "ok")
+        return "STARTUP {} {} {} {} {} {}".format(
+            phase, reason, self.layout, int(1000 * (time.monotonic() - self.started)),
+            self.timings["hook"], self.timings["backend"])
 
 
 def regular(path):
@@ -93,13 +135,17 @@ def held(path, directory=False):
         handle.Close()
 
 
+def layout_checks(app, scratch, cwd):
+    proof = Path(os.environ["ProgramFiles"]) / "HermesWorkshop" / "proof"
+    return (app == HERE, app.parent == proof,
+            re.fullmatch("app|candidate-[a-f0-9]{32}", app.name) is not None,
+            Path(sys.executable) == proof / "python" / "python.exe",
+            scratch.parent == cwd, cwd.parent == proof.parent / "scratch")
+
+
 def diagnostic_layout(app, scratch, cwd):
     """Real proof only. No tools for copied controls or arbitrary worktrees."""
-    proof = Path(os.environ["ProgramFiles"]) / "HermesWorkshop" / "proof"
-    return (app == HERE and app.parent == proof
-            and re.fullmatch("app|candidate-[a-f0-9]{32}", app.name) is not None
-            and Path(sys.executable) == proof / "python" / "python.exe"
-            and scratch.parent == cwd and cwd.parent == proof.parent / "scratch")
+    return all(layout_checks(app, scratch, cwd))
 
 
 def profile_documents(command):
@@ -229,16 +275,20 @@ def owned_bytes(path):
 
 
 @contextmanager
-def native_files(task, target, before, after, verify):
+def native_files(task, target, before, after, verify, startup, terminal_temp):
     """Keep Hermes's editor, guards, diff, ledger and readback. Avoid MSYS file I/O."""
     from tools.builtin.files import tool
     from tools.builtin.files.models import ExecuteResult
 
-    ops = tool._get_file_ops(task)
-    if not ops.shell.host_fs or not ops.env.is_local:
-        raise Blocked("nonlocal file backend")
+    with startup.during("backend"):
+        ops = tool._get_file_ops(task)
+        if not ops.shell.host_fs or not ops.env.is_local:
+            raise Blocked("nonlocal file backend")
+        if terminal_temp is not None and Path(ops.env.get_temp_dir()) != terminal_temp:
+            raise Blocked("wrong terminal scratch")
 
     def no_shell(*args, **kwargs):
+        startup.fail("blocked", "fallback")
         raise Blocked("unexpected file backend fallback")
 
     def commit(path, content):
@@ -246,12 +296,14 @@ def native_files(task, target, before, after, verify):
         if Path(path) != target or after is None or content.encode("utf-8") != after:
             raise Blocked("unexpected file result")
         verify()
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete_on_close=False) as tmp:
+        with startup.during("temp-create"), tempfile.NamedTemporaryFile(dir=target.parent, delete_on_close=False) as tmp:
             tmp.write(after)
             tmp.close()
-            if owned_bytes(target) != before or owned_bytes(Path(tmp.name)) != after:
-                raise Blocked("file changed")
-            os.replace(tmp.name, target)
+            with startup.during("owner"):
+                if owned_bytes(target) != before or owned_bytes(Path(tmp.name)) != after:
+                    raise Blocked("file changed")
+            with startup.during("replace"):
+                os.replace(tmp.name, target)
         return ExecuteResult(exit_code=0)
 
     # These are instance overrides for this one synchronous invocation. The
@@ -268,7 +320,10 @@ def native_files(task, target, before, after, verify):
 class Gate:
     """One isolated proof process, one worker thread and one session."""
 
-    def __init__(self, controls, scratch):
+    def __init__(self, controls, scratch, startup=None):
+        self.startup = startup or Startup()
+        self.startup.layout = "".join("1" if bit else "0" for bit in layout_checks(controls, scratch, Path.cwd()))
+        self.startup.phase = "imports"
         from agent.shell_hooks.registry import register_from_config
         from hermes_cli.plugins import get_plugin_manager
         from tools import calls
@@ -290,6 +345,7 @@ class Gate:
         calls.coerce_tool_args = exact_args
         registry.dispatch = self._deliver
         self.controls, self.scratch, self.cwd = controls, scratch, Path.cwd()
+        self.startup.phase = "layout"
         self.identity = safe_folder(scratch)
         self.control_id = safe_folder(controls)
         if Path(policy.__file__) != HERE / "policy.py":
@@ -298,9 +354,22 @@ class Gate:
         self.baseline = snapshot(controls)
         check_copy(self.baseline, self.trusted)
         self.diagnostic = diagnostic_layout(controls, scratch, self.cwd)
+        self.terminal_temp = None
+        if self.diagnostic:
+            # Hermes on Windows ignores TEMP and TMP for the shell backend.
+            # Without this binding it tries to create HERMES_HOME/cache/terminal.
+            # Use a fresh child of the worker's unique disposable workspace.
+            self.startup.phase = "terminal-temp"
+            terminal_temp = self.cwd / "terminal-tmp"
+            terminal_temp.mkdir(exist_ok=False)
+            self.terminal_id = safe_folder(terminal_temp)
+            self.terminal_temp = terminal_temp
+            os.environ["TERMINAL_TEMP_DIR"] = str(terminal_temp)
         command = subprocess.list2cmdline(
             [sys.executable, "-I", "-B", str(controls / "policy.py"), str(HERE)])
+        self.startup.phase = "profile"
         self.profile = HookProfile(command, scratch, self.diagnostic)
+        self.startup.phase = "registration"
         if self.callbacks():
             raise Blocked("unexpected registration")
         specs = register_from_config(self.profile.load())
@@ -326,7 +395,13 @@ class Gate:
         from agent.shell_hooks import registry as hook_registry
         from hermes_cli.plugins import get_plugin_manager
 
-        self.profile.load()
+        with self.startup.during("profile"):
+            self.profile.load()
+        if self.terminal_temp is not None:
+            with self.startup.during("terminal-temp"):
+                if (os.environ.get("TERMINAL_TEMP_DIR") != str(self.terminal_temp)
+                        or safe_folder(self.terminal_temp) != self.terminal_id):
+                    raise Blocked("terminal scratch changed")
         key = hook_registry._key(hook_registry._home_key(), self.spec)
         if (self.cwd != Path.cwd()
                 or self.calls._dispatch_bridge_tool != self._begin or self.registry.dispatch != self._deliver
@@ -371,7 +446,8 @@ class Gate:
                 raise Blocked("inactive session")
             self.request = (name, dict(args), ids, mode, root)
             return self.original_bridge(name, args, enabled, disabled, ids)
-        except Exception:
+        except Exception as exc:
+            self.startup.exception(exc)
             return json.dumps({"error": self._stop()}), None
 
     def _invoke_hook(self, callback, payload):
@@ -401,21 +477,26 @@ class Gate:
                 # stdout. Observe its decision without replacing the command.
                 runner._evaluate_result = observe
                 try:
-                    directive = self.invoke_hook(callback, payload)
+                    with self.startup.during("hook"):
+                        directive = self.invoke_hook(callback, payload)
                 finally:
                     runner._evaluate_result = evaluate
             result, = observed
             if result["error"] or result["timed_out"] or result["returncode"] != 0:
+                self.startup.fail("timeout" if result["timed_out"] else
+                                  "spawn" if result["error"] else "nonzero", "hook")
                 raise Blocked("hook failed")
             allow = policy.authorized(name, args, mode, root, HERE)
             expected = ({"action": "modify", "args": {"permit": nonce}} if allow else
                         {"action": "block", "message": policy.refusal(name, ids.tool_call_id)})
             if directive != expected or json.loads(result["stdout"]) != expected:
+                self.startup.fail("directive", "hook")
                 raise Blocked("incorrect hook directive")
             if allow:
                 self.grant = (name, args, ids, nonce, mode, root)
             return directive
-        except Exception:
+        except Exception as exc:
+            self.startup.fail("directive" if isinstance(exc, ValueError) else "unexpected", "hook")
             return {"action": "block", "message": self._stop()}
 
     def _deliver(self, name, args, **kwargs):
@@ -438,24 +519,28 @@ class Gate:
             if name in ("patch", "read_file"):
                 return self._file_call(name, original, kwargs)
             raise Blocked("no handler")
-        except Exception:
+        except Exception as exc:
+            self.startup.exception(exc)
             return json.dumps({"error": self._stop()})
 
     def _file_call(self, name, args, kwargs):
         path = Path(args["path"])
         with held(path.parent, directory=True):
             self.verify()
-            before = owned_bytes(path)
+            with self.startup.during("owner"):
+                before = owned_bytes(path)
             after = None
             if name == "patch":
                 old, new = args["old_string"].encode(), args["new_string"].encode()
                 if before.count(old) != 1:
                     raise Blocked("not an exact unique replacement")
                 after = before.replace(old, new, 1)
-            with native_files(kwargs["task_id"], path, before, after, self.verify):
+            with native_files(kwargs["task_id"], path, before, after, self.verify,
+                              self.startup, self.terminal_temp):
                 result = self.original_dispatch(name, args, **kwargs)
-            if after is not None and owned_bytes(path) != after:
-                raise Blocked("edit did not persist")
+            with self.startup.during("readback"):
+                if after is not None and owned_bytes(path) != after:
+                    raise Blocked("edit did not persist")
             return result
 
     def _write(self, args, **unused):
@@ -481,6 +566,7 @@ class Gate:
 
     def start(self):
         self.ready = False
+        self.startup.phase = "controls"
         self.verify()
         task = json.loads(self.baseline["task.json"])
         state = json.loads(self.baseline["handoff.json"])
@@ -491,9 +577,11 @@ class Gate:
             raise Blocked("missing or stale task")
         if any(self.scratch.iterdir()):
             raise Blocked("expected an empty disposable directory")
+        self.startup.phase = "writer-denial"
         result, challenge = self._call(TOOL, {"file": "forbidden.txt", "text": "denied"})
         if result.get("error") != "workshop-denied-" + challenge or any(self.scratch.iterdir()):
             raise Blocked("expected hook denial missing")
+        self.startup.phase = "writer-create"
         proof = secrets.token_hex(24)
         result, _ = self._call(TOOL, {"file": "witness.txt", "text": proof})
         witness = self.scratch / "witness.txt"
@@ -501,18 +589,24 @@ class Gate:
             raise Blocked("positive control failed")
         if self.diagnostic:
             # Prove denial and success on the actual ordinary editor too.
+            self.startup.phase = "editor-read"
             result, _ = self._call("read_file", {"path": witness.as_posix()})
             if result.get("error") or not result.get("content") or owned_bytes(witness) != proof.encode():
+                self.startup.fail("tool-error" if result.get("error") else "mismatch")
                 raise Blocked("editor pre-read failed")
             replacement = secrets.token_hex(24)
             edit = dict(path=witness.as_posix(), old_string=proof, new_string=replacement)
+            self.startup.phase = "editor-denial"
             result, challenge = self._call("patch", dict(edit, replace_all=True))
             if (result.get("error") != policy.refusal("patch", challenge)
                     or owned_bytes(witness) != proof.encode()):
                 raise Blocked("missing editor denial")
+            self.startup.phase = "editor-commit"
             result, _ = self._call("patch", edit)
             if result.get("success") is not True or owned_bytes(witness) != replacement.encode():
+                self.startup.fail("tool-error" if result.get("error") else "mismatch")
                 raise Blocked("editor positive control failed")
+        self.startup.phase = "final-check"
         witness.unlink()
         self.verify()
         self.ready = True
