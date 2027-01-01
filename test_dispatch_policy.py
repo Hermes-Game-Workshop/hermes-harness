@@ -17,7 +17,7 @@ import gate
 import policy
 
 
-def protected_startup():
+def protected_startup(minimal=False):
     """Child process with a newly created private application and profile."""
     import win32file
     import win32security as security
@@ -25,6 +25,10 @@ def protected_startup():
     if (home != Path(os.environ["HERMES_HOME"]) or APP != Path.cwd().parent / "proof" / "app"
             or not APP.parent.parent.name.startswith("synthetic-profile-")):
         raise RuntimeError("synthetic layout required")
+    if minimal:
+        for key in ("TERMINAL_TEMP_DIR", "TMPDIR"):
+            unittest.TestCase().assertNotIn(key, os.environ)
+        os.chdir(tempfile.mkdtemp(prefix="evidence-", dir=Path.cwd()))
     home.mkdir()
     # The launcher provisions the profile before any Hermes import.
     for name in ("cron", "sessions", "logs", "logs/curator", "memories", "pairing",
@@ -66,11 +70,37 @@ def protected_startup():
         from tools.calls import handle_function_call
         from agent.shell_hooks import consent
         from hermes_cli.config import get_config_path
+        if minimal:
+            # Reproduce the old Windows path decision with the actual backend.
+            # The read-only profile must still reject its fallback cache.
+            from terminal_backends.local import LocalEnvironment
+            from types import SimpleNamespace
+            with unittest.TestCase().assertRaises(PermissionError) as denied_cache:
+                LocalEnvironment.get_temp_dir(SimpleNamespace(env={}))
+            unittest.TestCase().assertEqual(Path(denied_cache.exception.filename), home / "cache")
         with patch.object(gate, "diagnostic_layout", return_value=True):
             session = gate.Gate(APP, trial)
             session.start()
             check = unittest.TestCase()
             check.assertTrue(session.ready)
+            if minimal:
+                check.assertEqual(Path(os.environ["TERMINAL_TEMP_DIR"]), Path.cwd() / "terminal-tmp")
+                check.assertTrue(session.terminal_temp.is_dir())
+                check.assertFalse((home / "cache").exists())
+                check.assertIsNone(session.startup.failure)
+                with patch.dict(os.environ, {"TERMINAL_TEMP_DIR": str(trial)}):
+                    with check.assertRaises(gate.Blocked):
+                        session.verify()
+                original = session.terminal_temp
+                moved = original.with_name("moved")
+                original.rename(moved)
+                try:
+                    original.mkdir()
+                    with check.assertRaises(gate.Blocked):
+                        session.verify()
+                finally:
+                    original.rmdir()
+                    moved.rename(original)
             check.assertEqual(get_config_path(), home / "config.yaml")
             check.assertEqual(consent.allowlist_path(), home / "shell-hooks-allowlist.json")
             check.assertEqual(consent.allowlisted_pairs(), {("pre_tool_call", cmd)})
@@ -92,6 +122,27 @@ def protected_startup():
 
 
 class ProtectedProfile(unittest.TestCase):
+    def test_minimal_windows_environment(self):
+        with tempfile.TemporaryDirectory(prefix="synthetic-profile-Program Files ") as tmp:
+            app = Path(tmp) / "proof" / "app"
+            app.mkdir(parents=True)
+            scratch = Path(tmp) / "scratch"
+            scratch.mkdir()
+            for name in (*gate.TRUSTED, Path(__file__).name):
+                shutil.copyfile(APP / name, app / name)
+            env = {key: os.environ[key] for key in (
+                "SystemRoot", "windir", "SystemDrive", "COMPUTERNAME", "PROCESSOR_ARCHITECTURE",
+                "ProgramFiles", "ProgramFiles(x86)", "ComSpec", "PATHEXT")}
+            win = Path(env["SystemRoot"])
+            git = Path(env["ProgramFiles"]) / "Git"
+            env["PATH"] = os.pathsep.join(map(str, (win / "System32", win, win / "System32/WindowsPowerShell/v1.0",
+                                                       git / "cmd", git / "usr/bin")))
+            env.update({k: str(scratch) for k in ("USERPROFILE", "HOME", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA")})
+            env.update(HERMES_HOME=str(app / "profile"), HERMES_DISABLE_TELEMETRY="1",
+                       UV_OFFLINE="1", PIP_NO_INDEX="1")
+            subprocess.run([sys.executable, "-I", "-B", str(app / Path(__file__).name), "--minimal-child"],
+                           env=env, cwd=scratch, check=True, timeout=60)
+
     def test_read_only_hermes_profile(self):
         with tempfile.TemporaryDirectory(prefix="synthetic-profile-") as tmp:
             app = Path(tmp) / "proof" / "app"
@@ -110,6 +161,19 @@ class ProtectedProfile(unittest.TestCase):
 class Policy(unittest.TestCase):
     root = Path("C:/Synthetic folder")
     app = Path("C:/Proof/app")
+
+    def test_first_failure_only_and_no_raw_error(self):
+        for exception, code in ((PermissionError, "denied"), (TimeoutError, "timeout"),
+                                (FileNotFoundError, "missing"), (gate.Blocked, "blocked"),
+                                (RuntimeError, "unexpected")):
+            trace = gate.Startup()
+            with self.assertRaises(exception):
+                with trace.during("editor-commit"), trace.during("replace"):
+                    raise exception("private-detail")
+            trace.exception(gate.Blocked("outer-error"))
+            self.assertEqual(trace.failure, ("replace", code))
+            self.assertNotIn("private-detail", trace.line())
+            self.assertNotIn("outer-error", trace.line())
 
     def test_exact_commands(self):
         python = self.app.parent / "python" / "python.exe"
@@ -236,6 +300,35 @@ class Dispatcher(unittest.TestCase):
                 self.assertEqual(result, {"error": "workshop policy refused " + name + " " + challenge})
                 self.assertIsNone(self.gate.grant)
 
+    def test_backend_denial_survives_outer_refusal(self):
+        self.target.write_bytes(b"intact")
+        with patch.object(self.gate, "startup", gate.Startup()) as startup, \
+                patch("tools.builtin.files.tool._get_file_ops", side_effect=PermissionError("private-detail")):
+            result, _ = self.gate._call("read_file", {"path": self.target.as_posix()})
+            self.assertEqual(result, {"error": gate.UNAVAILABLE})
+            self.assertFalse(self.gate.ready)
+            self.assertEqual(startup.failure, ("backend", "denied"))
+            self.assertNotIn("private-detail", startup.line())
+            self.assertEqual(self.target.read_bytes(), b"intact")
+
+    def test_hook_failure_codes_cannot_authorize_a_write(self):
+        payload = {"file": "witness.txt", "text": "unused"}
+        for changes, reason in (({"timed_out": True}, "timeout"),
+                                ({"error": "private-detail"}, "spawn"),
+                                ({"returncode": 17}, "nonzero"),
+                                ({"stdout": "{}"}, "directive")):
+            self.gate.start()
+            reply = dict(stdout="", stderr="", timed_out=False, error=None,
+                         elapsed_seconds=0.0, returncode=0)
+            with patch.object(self.gate, "startup", gate.Startup()) as startup, \
+                    patch("agent.shell_hooks.runner.spawn_hook", return_value=reply | changes):
+                result, _ = self.gate._call(gate.TOOL, payload)
+                self.assertEqual(result, {"error": gate.UNAVAILABLE})
+                self.assertFalse(self.gate.ready)
+                self.assertFalse(self.target.exists())
+                self.assertEqual(startup.failure, ("hook", reason))
+                self.assertNotIn("private-detail", startup.line())
+
     def test_skipping_hook_never_runs_handler(self):
         self.target.write_text("daffodil")
         args = dict(path=self.target.as_posix(), old_string="daffodil", new_string="iris")
@@ -337,5 +430,7 @@ class Dispatcher(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--profile-child"]:
         protected_startup()
+    elif sys.argv[1:] == ["--minimal-child"]:
+        protected_startup(minimal=True)
     else:
         unittest.main(verbosity=2)
