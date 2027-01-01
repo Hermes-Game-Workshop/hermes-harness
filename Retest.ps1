@@ -99,7 +99,9 @@ $manifest=Join-Path $PSScriptRoot 'manifest.json'
 Assert-Pinned $manifest $localData.manifest
 $package=Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($package.candidate -cnotmatch '^[A-F0-9]{64}$' -or
-    @($localData.binaries).Count -ne 3 -or @($localData.previous).Count -ne 2 -or
+    @($localData.binaries).Count -ne 3 -or @($localData.previous).Count -ne 3 -or
+    $localData.failedCandidate -cnotmatch '^[A-F0-9]{64}$' -or
+    $localData.failedCandidate -ceq $package.candidate -or
     ($localData.gameDepth -isnot [int] -and $localData.gameDepth -isnot [long]) -or
     $localData.gameDepth -lt 0 -or $localData.gameDepth -gt 100 -or
     $localData.boundaryCount -lt 1) {throw 'Invalid private binding.'}
@@ -124,11 +126,18 @@ $installed=Get-Content -LiteralPath "$base\passed.json" -Raw -Encoding UTF8 | Co
 $record=Get-Content -LiteralPath "$base\account.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $intent=Get-Content -LiteralPath "$base\pending.json" -Raw -Encoding UTF8 | ConvertFrom-Json
 $previous=@(Get-ChildItem -LiteralPath $base -Directory -Filter 'Evidence-*' -Force | Sort-Object CreationTime)
-if ($previous.Count -ne 2) { throw 'An extra trial or a missing receipt requires investigation.' }
+if ($previous.Count -ne 3) { throw 'An extra trial or a missing receipt requires investigation.' }
 $first=Join-Path $previous[0].FullName 'results.json'
-$last=Join-Path $previous[1].FullName 'results.json'
+$completed=Join-Path $previous[1].FullName 'results.json'
+$last=Join-Path $previous[2].FullName 'results.json'
 Assert-Pinned $first $localData.previous[0]
-Assert-Pinned $last $localData.previous[1]
+Assert-Pinned $completed $localData.previous[1]
+Assert-Pinned $last $localData.previous[2]
+$failedRun=Get-Content -LiteralPath $last -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($failedRun.candidate -cne $localData.failedCandidate -or $failedRun.workerExit -ne 10 -or
+    $failedRun.stopCategory -cne 'Blocked,worker-exit,incomplete' -or
+    !$failedRun.workerClosed -or !$failedRun.sameControls -or !$failedRun.fixtureIntact -or
+    @($failedRun.results).Count -ne 0) {throw 'Not the known blocked first repair.'}
 $cutoff=(Get-Item -LiteralPath $last).LastWriteTime
 if ($account.Enabled -or !$expiry -or $expiry -gt (Get-Date) -or !$installed.disabled -or
     $installed.probe -ne 'passed' -or $installed.identity -ne $sid.Value -or $record.sid -ne $sid.Value -or
@@ -207,11 +216,40 @@ function Save-WorkshopReceipt {
           [bool]$Closed,[bool]$Same,[bool]$Fixture,[string]$Failure,[string[]]$ExpectedIds)
     $lines=@()
     $categories=@()
+    $who=$null
+    $startup=$null
+    $phases=@('layout','imports','profile','registration','controls','terminal-temp','writer-denial',
+        'writer-create','editor-read','editor-denial','editor-commit','hook','backend','fallback',
+        'owner','temp-create','replace','readback','final-check','ready')
+    $reasons=@('denied','timeout','missing','blocked','unexpected','spawn','nonzero','directive',
+        'tool-error','mismatch','ok')
     if ($Failure) { $categories+=$Failure }
     if (!$Closed) { $categories+='worker-not-closed' }
     if (!$Same) { $categories+='controls-changed-or-unverified' }
     if (!$Fixture) { $categories+='fixture-changed-or-unverified' }
     foreach ($line in ($ConsoleText -split '\r?\n')) {
+        if ($line.StartsWith('IDENTITY')) {
+            if ($null -ne $who -or $null -ne $startup -or $lines.Count -or
+                $line -cne 'IDENTITY [PC]\hermesworker') { $categories+='invalid-identity'; continue }
+            $who='[PC]\hermesworker'
+            continue
+        }
+        if ($line.StartsWith('STARTUP')) {
+            if (!$who -or $null -ne $startup -or $lines.Count -or
+                $line -cnotmatch '^STARTUP ([a-z-]+) ([a-z-]+) ([01]{6}) ([0-9]{1,6}) ([0-9]{1,6}) ([0-9]{1,6})$' -or
+                $Matches[1] -cnotin $phases -or $Matches[2] -cnotin $reasons) {
+                $categories+='invalid-startup'
+                continue
+            }
+            $startup=[ordered]@{phase=$Matches[1]; reason=$Matches[2]; layout=$Matches[3];
+                elapsedMs=[int]$Matches[4]; hookMs=[int]$Matches[5]; backendMs=[int]$Matches[6]}
+            if ($startup.phase -cne 'ready' -or $startup.reason -cne 'ok' -or
+                $startup.layout -cne '111111' -or $startup.elapsedMs -gt 240000 -or
+                $startup.hookMs -gt $startup.elapsedMs -or $startup.backendMs -gt $startup.elapsedMs) {
+                $categories+='startup-failed'
+            }
+            continue
+        }
         if ($line.StartsWith('STOP ')) {
             $name=$line.Substring(5)
             if ($name -cnotin 'Blocked','RuntimeError','PermissionError','FileNotFoundError','TimeoutExpired',
@@ -230,6 +268,7 @@ function Save-WorkshopReceipt {
             $lines+=$row
         } catch { $categories+='invalid-row' }
     }
+    if (!$who -or $null -eq $startup) { $categories+='bootstrap-incomplete' }
     if ($ExitCode -ne 0) { $categories+='worker-exit' }
     if ($lines.Count -ne $ExpectedIds.Count -or (Compare-Object $ExpectedIds $lines.test -CaseSensitive)) {
         $categories+='incomplete'
@@ -241,6 +280,8 @@ function Save-WorkshopReceipt {
         sameControls=$Same
         fixtureIntact=$Fixture
         workerExit=$ExitCode
+        workerIdentity=$who
+        startup=$startup
         stopCategory=($categories -join ',')
         results=$lines
     }
