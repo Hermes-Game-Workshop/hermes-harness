@@ -34,3 +34,41 @@ foreach ($trial in $trials) {
     } finally { [IO.File]::Delete($target) }
 }
 Write-Output 'Four synthetic failure receipts passed.'
+
+$identity='IDENTITY [PC]\hermesworker'
+$ok='STARTUP ready ok 111111 421 220 186'
+$failure='STARTUP backend denied 111111 91 27 6'
+$good=$row.Replace('"FAIL"','"PASS"').Replace('unexpected change','synthetic only')
+$samples=@(
+    @{items=@($identity,$ok,$good); reason=''},
+    @{items=@($identity,$failure,'STOP Blocked'); reason='startup-failed'},
+    @{items=@($good); reason='bootstrap-incomplete'},
+    @{items=@($identity,$identity,$ok,$good); reason='invalid-identity'},
+    @{items=@($identity,$ok,$ok,$good); reason='invalid-startup'},
+    @{items=@($ok,$identity,$good); reason='invalid-startup'},
+    @{items=@($identity,$ok.Replace('111111','111011'),$good); reason='startup-failed'},
+    @{items=@($identity,$ok.Replace('220','999'),$good); reason='startup-failed'},
+    @{items=@($identity,$ok.Replace('ready','private-detail'),$good); reason='invalid-startup'},
+    @{items=@($identity,$ok.Replace(' ok ',' private-detail '),$good); reason='invalid-startup'},
+    @{items=@($identity,$ok.Replace('421','-1'),$good); reason='invalid-startup'},
+    @{items=@('IDENTITY private-detail',$ok,$good); reason='invalid-identity'}
+)
+foreach ($sample in $samples) {
+    $target=Join-Path ([IO.Path]::GetTempPath()) ('workshop-'+[guid]::NewGuid().ToString('N')+'.json')
+    $r=Save-WorkshopReceipt -Destination $target -Revision ('A'*64) -ConsoleText ($sample.items -join "`n") -ExitCode 0 -Closed $true -Same $true -Fixture $true -Failure '' -ExpectedIds @('2e1')
+    try {
+        $content=Get-Content -LiteralPath $target -Encoding UTF8 -Raw
+        if ($content.Contains('private-detail')) {throw 'Unexpected diagnostic content.'}
+        if ($sample.reason) {
+            if (!$r.stopCategory.Contains($sample.reason)) { throw 'Invalid startup record accepted.' }
+        } elseif ($r.stopCategory -or $r.startup.phase -cne 'ready' -or $r.workerIdentity -cne '[PC]\hermesworker') {
+            throw 'Valid startup record rejected.'
+        }
+        if ($sample.items -contains $failure) {
+            if ($r.startup.phase -cne 'backend' -or $r.startup.reason -cne 'denied' -or $r.results.Count -ne 0) {
+                throw 'Startup failure was lost.'
+            }
+        }
+    } finally { [IO.File]::Delete($target) }
+}
+Write-Output 'Twelve startup receipt checks passed.'
