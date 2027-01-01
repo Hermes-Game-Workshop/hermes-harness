@@ -7,6 +7,56 @@ from pathlib import Path
 OWNER = 286852681
 REPOS = {"Hermes-Game-Workshop/hermes-harness", "Hermes-Game-Workshop/forever"}
 UPDATE_BYPASS = [{"actor_type": "User", "actor_id": OWNER, "bypass_mode": "always"}]
+VERIFY = ".github/workflows/verify.yml"
+
+
+def verified_execution(repo, pr, reviewed, runs, checks, jobs):
+    """Join independently fetched run, check and latest-attempt job records.
+
+    Caller supplies the complete current lists and separately reviewed revisions.
+    No permission decision or network mutation is performed here.
+    """
+    def need(test):
+        if not test:
+            raise ValueError("Insufficient execution evidence")
+    need(repo in REPOS and reviewed["repository"] == repo and pr["state"] == "open")
+    for key in ("head", "base", "merge", "workflow_blob"):
+        need(re.fullmatch("[a-f0-9]{40}", reviewed[key]) and reviewed[key] == pr[key])
+    need(len({pr[k] for k in ("head", "base", "merge")}) == 3 and
+         reviewed["number"] == pr["number"] and pr["author_id"] == 375829058)
+    need(all(type(reviewed[k]) is int and reviewed[k] > 0 for k in ("run_id", "attempt", "workflow_id")))
+    matches = [r for r in runs if r["head_sha"] == pr["head"] and r["path"] == VERIFY]
+    need(matches and all(type(r["run_number"]) is int and type(r["run_attempt"]) is int for r in matches))
+    matches.sort(key=lambda r: (r["run_number"], r["run_attempt"]), reverse=True)
+    run = matches[0]
+    need(sum((r["run_number"], r["run_attempt"]) == (run["run_number"], run["run_attempt"])
+             for r in matches) == 1)
+    need(run["repository"]["full_name"] == repo == run["head_repository"]["full_name"]
+         and run["event"] == "pull_request" and run["workflow_id"] == reviewed["workflow_id"]
+         and run["id"] == reviewed["run_id"] and run["run_attempt"] == reviewed["attempt"]
+         and run["status"] == "completed" and run["conclusion"] == "success")
+    need(any(p["number"] == pr["number"] and p["base"]["ref"] == "main" and
+             p["base"]["sha"] == pr["base"] and p["head"]["sha"] == pr["head"]
+             for p in run["pull_requests"]))
+    results = [c for c in checks if c["name"] == "verify" and c["head_sha"] == pr["head"]]
+    need(results and all(type(c["id"]) is int and c["app"]["id"] == 15368 for c in results))
+    need(len({c["id"] for c in results}) == len(results))
+    last = max(results, key=lambda c: c["id"])
+    need(last["conclusion"] == "success" and last["status"] == "completed")
+    expected = {"baseline", "verify"}
+    if repo.endswith("/hermes-harness"):
+        expected.add("windows_policy")
+    need(len(jobs) == len(expected) and {j["name"] for j in jobs} == expected)
+    stamp = f"Proof {pr['base']} {pr['head']} {pr['merge']} {run['id']} {run['run_attempt']}"
+    for job in jobs:
+        need(job["run_id"] == run["id"] and job.get("run_attempt", run["run_attempt"]) == run["run_attempt"]
+             and job["head_sha"] == pr["head"] and job["status"] == "completed"
+             and job["conclusion"] == "success")
+        steps = [step for step in job["steps"] if step["name"] == stamp]
+        need(len(steps) == 1 and steps[0]["status"] == "completed" and steps[0]["conclusion"] == "success")
+        if job["name"] == "verify":
+            need(job["check_run_url"] == f"https://api.github.com/repos/{repo}/check-runs/{last['id']}")
+    return run["id"], run["run_attempt"]
 
 
 def review_rules(rules):
@@ -16,6 +66,8 @@ def review_rules(rules):
     p = rules.get("pull_request", {})
     count = p.get("required_approving_review_count")
     dismissal = p.get("dismissal_restriction", {})
+    if p.get("require_last_push_approval") is True:
+        errors.append("The owner cannot both push the maintenance revision and satisfy last-push approval")
     if not (type(count) is int and count >= 1 and p.get("require_code_owner_review") is True and
             p.get("dismiss_stale_reviews_on_push") is True and dismissal.get("enabled") is True and
             dismissal.get("allowed_actors") == [{"id": OWNER, "type": "User"}]):
@@ -78,6 +130,12 @@ def inspect(snapshot):
         errors.append("No open request to inspect")
     for pr in open_prs:
         found = [c for c in pr["checks"] if c["name"] == "verify"]
+        if len(found) > 1:
+            ids = [c.get("id") for c in found]
+            if (all(type(n) is int and n > 0 for n in ids) and len(set(ids)) == len(ids) and
+                    all(c.get("app", {}).get("id") == 15368 and c.get("head_sha") == pr["head"]
+                        for c in found)):
+                found = [max(found, key=lambda c: c["id"])]
         if not (len(main) == 1 and pr["base"] == main[0]["sha"] and
                 re.fullmatch("[a-f0-9]{40}", pr["head"]) and len(found) == 1 and
                 found[0].get("head_sha") == pr["head"] and found[0].get("app", {}).get("id") == 15368 and
