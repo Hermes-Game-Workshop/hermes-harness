@@ -1,0 +1,190 @@
+# Called only from verify.yml. One independent output per language.
+name: CodeQL
+'on':
+  workflow_call:
+    outputs:
+      actions:
+        description: Processed actions upload
+        value: ${{ jobs.actions.outputs.proof }}
+      python:
+        description: Processed python upload
+        value: ${{ jobs.python.outputs.proof }}
+      javascript:
+        description: Processed javascript upload
+        value: ${{ jobs.javascript.outputs.proof }}
+      csharp:
+        description: Processed csharp upload
+        value: ${{ jobs.csharp.outputs.proof }}
+permissions: {}
+jobs:
+  actions:
+    name: scan-actions
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      proof: ${{ steps.receipt.outputs.proof }}
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Initialize actions
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: actions
+          build-mode: none
+      - name: Analyze actions
+        id: analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: /language:actions
+          upload: always
+          upload-database: false
+          wait-for-processing: true
+      - name: Scan actions ${{ github.event_name }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
+        id: receipt
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-id }}
+        with:
+          script: |
+            const e = process.env
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.SARIF || '')) {
+              throw Error('Missing CodeQL upload ID')
+            }
+            core.setOutput('proof', JSON.stringify([
+              'actions', e.SARIF, e.GITHUB_REF, e.GITHUB_SHA, e.GITHUB_RUN_ID, e.GITHUB_RUN_ATTEMPT
+            ]))
+  python:
+    name: scan-python
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      proof: ${{ steps.receipt.outputs.proof }}
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Initialize python
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: python
+          build-mode: none
+      - name: Analyze python
+        id: analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: /language:python
+          upload: always
+          upload-database: false
+          wait-for-processing: true
+      - name: Scan python ${{ github.event_name }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
+        id: receipt
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-id }}
+        with:
+          script: |
+            const e = process.env
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.SARIF || '')) {
+              throw Error('Missing CodeQL upload ID')
+            }
+            core.setOutput('proof', JSON.stringify([
+              'python', e.SARIF, e.GITHUB_REF, e.GITHUB_SHA, e.GITHUB_RUN_ID, e.GITHUB_RUN_ATTEMPT
+            ]))
+  javascript:
+    name: scan-javascript
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      proof: ${{ steps.receipt.outputs.proof }}
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Initialize javascript-typescript
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - name: Analyze javascript-typescript
+        id: analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: /language:javascript-typescript
+          upload: always
+          upload-database: false
+          wait-for-processing: true
+      - name: Scan javascript-typescript ${{ github.event_name }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
+        id: receipt
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-id }}
+        with:
+          script: |
+            const e = process.env
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.SARIF || '')) {
+              throw Error('Missing CodeQL upload ID')
+            }
+            core.setOutput('proof', JSON.stringify([
+              'javascript-typescript', e.SARIF, e.GITHUB_REF, e.GITHUB_SHA, e.GITHUB_RUN_ID, e.GITHUB_RUN_ATTEMPT
+            ]))
+  csharp:
+    name: scan-csharp
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    outputs:
+      proof: ${{ steps.receipt.outputs.proof }}
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            **/*.[cC][sS]
+      - name: Initialize csharp
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          languages: csharp
+          build-mode: none
+      - name: Analyze csharp
+        id: analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
+        with:
+          category: /language:csharp
+          upload: always
+          upload-database: false
+          wait-for-processing: true
+      - name: Scan csharp ${{ github.event_name }} ${{ github.sha }} ${{ github.run_id }} ${{ github.run_attempt }}
+        id: receipt
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        env:
+          SARIF: ${{ steps.analyze.outputs.sarif-id }}
+        with:
+          script: |
+            const e = process.env
+            if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(e.SARIF || '')) {
+              throw Error('Missing CodeQL upload ID')
+            }
+            core.setOutput('proof', JSON.stringify([
+              'csharp', e.SARIF, e.GITHUB_REF, e.GITHUB_SHA, e.GITHUB_RUN_ID, e.GITHUB_RUN_ATTEMPT
+            ]))
